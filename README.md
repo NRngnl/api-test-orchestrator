@@ -68,6 +68,32 @@ function fn() {
 }
 ```
 
+## Where Feature Config Comes From
+
+`ApiTestOrchestrator.fromEnvironment()` reads the config file named by the
+`ato.config` system property, then by the `ATO_CONFIG` environment variable.
+With neither it uses defaults, plus a database target when `ATO_JDBC_URL` is set.
+
+The CLI sets `ato.config` to the absolute path given with `--config` before it
+starts Karate, so features read the same file as the CLI: `karate.*`,
+`database.*` and every other key. An explicit `--config` wins over a different
+`-Dato.config` or `ATO_CONFIG`, and the CLI then prints one `[engine:warn]` line
+on stderr naming both paths. If your code starts Karate without this CLI, set
+`ato.config` or `ATO_CONFIG` yourself.
+
+## `@parallel=false` Is Ignored
+
+Karate v2 ignores `@parallel=false` and uses `@lock=<name>` instead. Karate logs
+its own warning for the tag. So that every occurrence is listed with its place,
+the CLI also scans the feature files it passes to Karate before the run and prints
+`[engine:warn] <file>:<line> @parallel=false is ignored by Karate v2, use @lock=<name> instead`
+on stderr for each occurrence on a tag line. The warning does not fail the run.
+
+The scan covers positional paths, or `karate.defaultPaths` when none are given.
+It reads files and walks directories recursively, resolves relative paths
+against the JVM working directory as Karate does, and skips `classpath:` paths. Comments, step text
+and doc strings are not reported.
+
 ## Restarting a Mock on the Same Port
 
 Mocks send `Connection: close` on every response a mock scenario produces,
@@ -103,7 +129,8 @@ If the port is still held after the wait, `stop` throws and the mock is dropped
 from the registry.
 
 Features read both settings through `ApiTestOrchestrator.fromEnvironment()`, so
-they must be in the config file that `ATO_CONFIG` (or `-Dato.config`) names.
+they come from the config file described in
+[Where Feature Config Comes From](#where-feature-config-comes-from).
 
 ## Project-Specific Rules
 

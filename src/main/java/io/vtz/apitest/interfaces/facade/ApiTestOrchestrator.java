@@ -20,6 +20,8 @@ import java.util.Map;
 import java.util.Set;
 
 public class ApiTestOrchestrator implements AutoCloseable {
+    public static final String CONFIG_PROPERTY = "ato.config";
+    private static final String CONFIG_ENVIRONMENT_VARIABLE = "ATO_CONFIG";
     private static final KarateMockServerRegistry PROCESS_MOCK_SERVERS = new KarateMockServerRegistry();
     private static final DatabaseGatewayRegistry PROCESS_DATABASE_GATEWAYS = new DatabaseGatewayRegistry();
 
@@ -53,12 +55,17 @@ public class ApiTestOrchestrator implements AutoCloseable {
                 processFacade);
     }
 
-    public static ApiTestOrchestrator fromEnvironment() {
-        String configPath = System.getProperty("ato.config");
+    public static String configPathFromEnvironment() {
+        String configPath = System.getProperty(CONFIG_PROPERTY);
         if (configPath == null || configPath.isBlank()) {
-            configPath = System.getenv("ATO_CONFIG");
+            configPath = System.getenv(CONFIG_ENVIRONMENT_VARIABLE);
         }
-        if (configPath != null && !configPath.isBlank()) {
+        return configPath == null || configPath.isBlank() ? null : configPath;
+    }
+
+    public static ApiTestOrchestrator fromEnvironment() {
+        String configPath = configPathFromEnvironment();
+        if (configPath != null) {
             return fromConfig(configPath);
         }
         FrameworkConfig config = new FrameworkConfig();
