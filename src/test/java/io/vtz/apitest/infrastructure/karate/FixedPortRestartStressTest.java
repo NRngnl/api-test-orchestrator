@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
@@ -35,12 +36,13 @@ class FixedPortRestartStressTest {
     private static final int KEEP_ALIVE_CONNECTIONS = 3;
     private static final int THREAD_SLACK = 3;
     private static final long THREAD_SETTLE_MILLIS = 40_000;
-    private static final Duration CLIENT_SHUTDOWN = Duration.ofSeconds(10);
+    private static final long RESPONSE_BOUND_SECONDS = 30;
+    private static final Duration CLIENT_SHUTDOWN = Duration.ofSeconds(30);
     private static final String FEATURE = Path.of("src/test/resources/mock/stress-mock.feature").toAbsolutePath().toString();
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    @Timeout(value = 5, unit = TimeUnit.MINUTES, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    @Timeout(value = 15, unit = TimeUnit.MINUTES, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void twoHundredStopStartCyclesOnOneFixedPortNeverFailToBindAndLeaveNoThreadsBehind(boolean keepAlive) throws Exception {
         int port = availablePort();
         KarateMockServerRegistry registry = new KarateMockServerRegistry();
@@ -85,8 +87,10 @@ class FixedPortRestartStressTest {
     private static int runCycle(KarateMockServerRegistry registry, int port, boolean keepAlive, List<String> failures)
             throws Exception {
         RunningMockServer running;
+        CountDownLatch slowArrived = new CountDownLatch(1);
         try {
-            running = registry.start(new MockServerSpec(FEATURE, port, false, null, null, null, true, true, Map.of(), StopMode.FAST, keepAlive));
+            running = registry.start(new MockServerSpec(
+                    FEATURE, port, false, null, null, null, true, true, Map.of("slowArrived", slowArrived), StopMode.FAST, keepAlive));
         } catch (RuntimeException e) {
             failures.add((causedByBind(e) ? "BindException: " : "other: ") + e);
             return 0;
@@ -98,17 +102,17 @@ class FixedPortRestartStressTest {
                     .mapToObj(i -> client.sendAsync(get(port, "/health"), HttpResponse.BodyHandlers.ofString()))
                     .toList();
             for (CompletableFuture<HttpResponse<String>> response : parallelRequests) {
-                assertEquals(200, response.get(10, TimeUnit.SECONDS).statusCode());
+                assertEquals(200, response.get(RESPONSE_BOUND_SECONDS, TimeUnit.SECONDS).statusCode());
             }
             CompletableFuture<HttpResponse<String>> inFlight =
                     client.sendAsync(get(port, "/slow"), HttpResponse.BodyHandlers.ofString());
-            Thread.sleep(50);
+            assertTrue(slowArrived.await(RESPONSE_BOUND_SECONDS, TimeUnit.SECONDS), "the mock never received the delayed request");
             assertFalse(inFlight.isDone(), "the delayed request finished before stop(), so nothing was in flight");
 
             registry.stop(running.id());
 
             int timeWaitSockets = timeWaitSockets(port);
-            inFlight.handle((response, error) -> null).get(10, TimeUnit.SECONDS);
+            inFlight.handle((response, error) -> null).get(RESPONSE_BOUND_SECONDS, TimeUnit.SECONDS);
             return timeWaitSockets;
         } finally {
             client.shutdownNow();

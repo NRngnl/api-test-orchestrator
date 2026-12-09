@@ -7,7 +7,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 
-final class MockPortGate {
+class MockPortGate {
     private static final Logger LOG = LoggerFactory.getLogger(MockPortGate.class);
 
     private static final long DEFAULT_WAIT_CAP_MILLIS = 70_000;

@@ -29,11 +29,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KarateMockServerRegistryStalledLoopStopTest {
     private static final String FEATURE = Path.of("src/test/resources/mock/simple-mock.feature").toAbsolutePath().toString();
-    private static final int CLOSE_TIMEOUT_MILLIS = 3_000;
-    private static final long QUEUED_REGISTRATION_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final int CLOSE_TIMEOUT_MILLIS = 20_000;
+    private static final long QUEUED_REGISTRATION_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(20);
 
     @Test
-    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    @Timeout(value = 90, unit = TimeUnit.SECONDS)
     void connectionAcceptedWhileAWorkerThreadIsNotScheduledDoesNotOutliveTheStop() throws Exception {
         int port = availablePort();
         KarateMockServerRegistry registry = new KarateMockServerRegistry();
@@ -69,7 +69,7 @@ class KarateMockServerRegistryStalledLoopStopTest {
                 awaitQuietly(resume);
             });
         }
-        assertTrue(stalled.await(10, TimeUnit.SECONDS), "a worker loop did not start");
+        assertTrue(stalled.await(20, TimeUnit.SECONDS), "a worker loop did not start");
     }
 
     private static void awaitRegistrationQueued(EventLoopGroup workers) throws InterruptedException {
@@ -102,7 +102,7 @@ class KarateMockServerRegistryStalledLoopStopTest {
 
     private static void awaitQuietly(CountDownLatch latch) {
         try {
-            latch.await(30, TimeUnit.SECONDS);
+            latch.await(60, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

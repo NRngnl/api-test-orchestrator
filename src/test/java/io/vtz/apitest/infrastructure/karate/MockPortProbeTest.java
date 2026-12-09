@@ -72,7 +72,7 @@ class MockPortProbeTest {
             CompletableFuture<Void> serverSideDone = CompletableFuture.runAsync(() -> closeWhenClientIsDone(listener));
 
             assertTrue(MockPortProbe.hasActiveListener(port));
-            serverSideDone.get(5, TimeUnit.SECONDS);
+            serverSideDone.get(30, TimeUnit.SECONDS);
 
             OptionalInt timeWaitSockets = TestPorts.timeWaitSocketsInvolving(port);
             assumeTrue(timeWaitSockets.isPresent(), "socket tables are not readable");

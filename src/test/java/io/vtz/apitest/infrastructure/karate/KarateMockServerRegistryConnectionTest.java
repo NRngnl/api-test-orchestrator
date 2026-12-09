@@ -4,9 +4,12 @@ import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
 import io.vtz.apitest.domain.mock.StopMode;
 import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.apache.hc.core5.util.TimeValue;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -98,7 +101,7 @@ class KarateMockServerRegistryConnectionTest {
     void restartOnTheSameFixedPortServesTheSecondCallFromOnePooledClient() throws Exception {
         int port = availablePort();
         KarateMockServerRegistry registry = new KarateMockServerRegistry();
-        try (CloseableHttpClient client = HttpClients.custom().disableAutomaticRetries().build()) {
+        try (CloseableHttpClient client = pooledClientWithoutRevalidation()) {
             RunningMockServer first = registry.start(spec(SIMPLE, port, false));
             assertEquals(200, status(client, port));
             registry.stop(first.id());
@@ -114,7 +117,7 @@ class KarateMockServerRegistryConnectionTest {
     void restartOnTheSameFixedPortFailsTheSecondCallFromOnePooledClientWhenMockKeepsConnectionsAlive() throws Exception {
         int port = availablePort();
         KarateMockServerRegistry registry = new KarateMockServerRegistry();
-        try (CloseableHttpClient client = HttpClients.custom().disableAutomaticRetries().build()) {
+        try (CloseableHttpClient client = pooledClientWithoutRevalidation()) {
             RunningMockServer first = registry.start(spec(SIMPLE, port, true));
             assertEquals(200, status(client, port));
             registry.stop(first.id());
@@ -124,6 +127,18 @@ class KarateMockServerRegistryConnectionTest {
         } finally {
             registry.stopAll();
         }
+    }
+
+    private static CloseableHttpClient pooledClientWithoutRevalidation() {
+        ConnectionConfig neverRevalidate = ConnectionConfig.custom()
+                .setValidateAfterInactivity(TimeValue.NEG_ONE_MILLISECOND)
+                .build();
+        return HttpClients.custom()
+                .disableAutomaticRetries()
+                .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
+                        .setDefaultConnectionConfig(neverRevalidate)
+                        .build())
+                .build();
     }
 
     private static List<String> connectionHeaders(int port) throws IOException, InterruptedException {

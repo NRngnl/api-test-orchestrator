@@ -1,7 +1,8 @@
 Feature: stress mock
 
 Scenario: pathMatches('/slow')
-* def responseDelay = 400
+* slowArrived.countDown()
+* def responseDelay = 60000
 * def response = { ok: true }
 
 Scenario: pathMatches('/health')
