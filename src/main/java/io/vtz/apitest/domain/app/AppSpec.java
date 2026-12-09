@@ -13,6 +13,7 @@ public record AppSpec(
         Path envFile,
         Map<String, String> environment,
         Map<String, String> dbEnv,
+        Map<String, String> replicaEnv,
         URI baseUrl,
         HealthCheck health,
         Duration stopGrace,
@@ -33,6 +34,7 @@ public record AppSpec(
         command = List.copyOf(command);
         environment = Map.copyOf(environment == null ? Map.of() : environment);
         dbEnv = Map.copyOf(dbEnv == null ? Map.of() : dbEnv);
+        replicaEnv = Map.copyOf(replicaEnv == null ? Map.of() : replicaEnv);
         stopGrace = stopGrace == null ? DEFAULT_STOP_GRACE : stopGrace;
         if (stopGrace.isNegative()) {
             throw new IllegalArgumentException("stopGrace must not be negative");

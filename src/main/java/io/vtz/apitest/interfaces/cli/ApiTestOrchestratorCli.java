@@ -2,18 +2,23 @@ package io.vtz.apitest.interfaces.cli;
 
 import io.vtz.apitest.application.port.ApiProcessPort;
 import io.vtz.apitest.application.port.KarateRunnerPort;
+import io.vtz.apitest.application.port.WorkerDatabasePort;
 import io.vtz.apitest.application.service.AppEnvironment;
 import io.vtz.apitest.application.service.AppLauncher;
 import io.vtz.apitest.application.service.AppStartException;
 import io.vtz.apitest.application.service.DotenvParser;
 import io.vtz.apitest.application.service.ParallelFalseTagScanner;
+import io.vtz.apitest.application.service.WorkerDatabases;
 import io.vtz.apitest.application.usecase.RunKarateSuite;
 import io.vtz.apitest.application.usecase.SuiteOutcome;
 import io.vtz.apitest.domain.app.AppSpec;
+import io.vtz.apitest.domain.db.DatabaseNames;
+import io.vtz.apitest.domain.db.DatabaseTarget;
 import io.vtz.apitest.domain.test.TestRunRequest;
 import io.vtz.apitest.domain.test.TestRunResult;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.infrastructure.config.FrameworkConfigLoader;
+import io.vtz.apitest.infrastructure.db.MysqlWorkerDatabases;
 import io.vtz.apitest.infrastructure.karate.FeatureFileLocator;
 import io.vtz.apitest.infrastructure.karate.KarateCoreRunner;
 import io.vtz.apitest.infrastructure.process.ApiProcessSupervisor;
@@ -31,8 +36,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 
 @Command(
         name = "api-test-orchestrator",
@@ -64,12 +69,20 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     @Option(names = "--no-api", description = "Do not start the configured API process or apps")
     boolean noApi;
 
+    @Option(names = "--worker", description = "Worker number n: databases listed under 'databases' become <name>_w<n>, created from a template")
+    Integer worker;
+
+    @Option(names = "--drop-worker-databases", description = "Drop the databases of --worker and exit without running")
+    boolean dropWorkerDatabases;
+
     @Parameters(arity = "0..*", description = "Scenario feature paths")
     List<String> paths = new ArrayList<>();
 
     KarateRunnerPort karateRunner = new KarateCoreRunner();
 
     Supplier<ApiProcessPort> processes = ApiProcessSupervisor::new;
+
+    Function<DatabaseTarget, WorkerDatabasePort> workerDatabasePorts = MysqlWorkerDatabases::new;
 
     public static void main(String[] args) {
         capNettyEventLoopThreads();
@@ -89,15 +102,53 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         warnOnParallelFalseTags(request.paths());
 
         List<AppSpec> apps;
+        DatabaseNames names;
+        WorkerDatabases workerDatabases;
         try {
             apps = config.toAppSpecs();
+            names = config.toDatabaseNames(worker);
+            config.toChildDatabaseEnv(names, key -> null);
+            workerDatabases = new WorkerDatabases(
+                    workerDatabasePorts.apply(config.toMysqlTarget()), names, config.toLogicalDatabases());
         } catch (IllegalArgumentException e) {
+            System.err.println("[engine:error] " + e.getMessage());
+            return 1;
+        }
+        try (workerDatabases) {
+            return run(config, request, apps, names, workerDatabases);
+        }
+    }
+
+    private Integer run(
+            FrameworkConfig config, TestRunRequest request, List<AppSpec> apps, DatabaseNames names,
+            WorkerDatabases workerDatabases) {
+        if (worker == null) {
+            System.clearProperty(ApiTestOrchestrator.WORKER_PROPERTY);
+        } else {
+            System.setProperty(ApiTestOrchestrator.WORKER_PROPERTY, worker.toString());
+        }
+        try {
+            if (dropWorkerDatabases) {
+                workerDatabases.drop();
+                return 0;
+            }
+            if (names.perWorker()) {
+                if (!noApi) {
+                    apps.stream().filter(app -> app.dbEnv().isEmpty()).forEach(app -> System.err.println(
+                            "[engine:warn] app '" + app.name() + "' has no dbEnv, so it uses the logical databases,"
+                                    + " which every worker shares"));
+                }
+                workerDatabases.prepare();
+                System.out.println("[engine] worker " + worker + " databases: " + String.join(", ", names.workerDatabases()));
+            }
+        } catch (IllegalStateException | IllegalArgumentException | UncheckedIOException e) {
             System.err.println("[engine:error] " + e.getMessage());
             return 1;
         }
         ConsoleAppEvents events = new ConsoleAppEvents(
                 config.toLogFilterRule(), new ApiLogFormatter(config.logging), config.logging.failedOnly);
-        AppEnvironment environment = new AppEnvironment(new DotenvParser(), System.getenv(), UnaryOperator.identity());
+        AppEnvironment environment = new AppEnvironment(
+                new DotenvParser(), System.getenv(), names::physical, config.toReplicaToPrimary());
         RunKarateSuite suite = new RunKarateSuite(
                 karateRunner, new AppLauncher(processes, new HealthProbe(), environment, events));
 

@@ -62,7 +62,7 @@ class AppGraphTest {
 
     static AppSpec app(String name, String... dependsOn) {
         URI url = URI.create("http://127.0.0.1:1/");
-        return new AppSpec(name, List.of(name), null, null, Map.of(), Map.of(), url,
+        return new AppSpec(name, List.of(name), null, null, Map.of(), Map.of(), Map.of(), url,
                 new HealthCheck(HealthCheck.Kind.HTTP, url, Duration.ofSeconds(1), Duration.ofMillis(10)),
                 null, List.of(dependsOn));
     }

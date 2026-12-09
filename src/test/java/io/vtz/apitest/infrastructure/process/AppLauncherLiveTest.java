@@ -135,7 +135,7 @@ class AppLauncherLiveTest {
                 "echo \"layers:$PATH:$FILE_ONLY:$ENV_ONLY\"", port, directory), Duration.ofSeconds(BOUND_SECONDS));
         AppSpec app = new AppSpec(base.name(), base.command(), null, envFile,
                 Map.of("PATH", "from-environment", "ENV_ONLY", "environment"), Map.of("PATH", "from-db"),
-                base.baseUrl(), base.health(), null, List.of());
+                Map.of(), base.baseUrl(), base.health(), null, List.of());
 
         try (RunningApps running = launcher(new HealthProbe(), System.getenv()).start(List.of(app))) {
             assertTrue(running.crashes().isEmpty());
@@ -148,7 +148,7 @@ class AppLauncherLiveTest {
     void missingEnvFileFailsTheStartNamingTheFile() throws IOException {
         Path missing = directory.resolve("absent.env");
         AppSpec base = http("orders", StubHttpApp.freePort(), List.of("/bin/sh", "-c", "sleep 600"), Duration.ofSeconds(BOUND_SECONDS));
-        AppSpec app = new AppSpec(base.name(), base.command(), null, missing, null, null, base.baseUrl(), base.health(), null, null);
+        AppSpec app = new AppSpec(base.name(), base.command(), null, missing, null, null, null, base.baseUrl(), base.health(), null, null);
 
         AppStartException error = assertThrows(AppStartException.class,
                 () -> launcher(new HealthProbe(), Map.of()).start(List.of(app)));
@@ -192,12 +192,12 @@ class AppLauncherLiveTest {
             }
         };
         return new AppLauncher(ApiProcessSupervisor::new, probe,
-                new AppEnvironment(new DotenvParser(), inherited, UnaryOperator.identity()), events);
+                new AppEnvironment(new DotenvParser(), inherited, UnaryOperator.identity(), true), events);
     }
 
     private static AppSpec http(String name, int port, List<String> command, Duration healthTimeout) {
         URI baseUrl = URI.create("http://127.0.0.1:" + port);
-        return new AppSpec(name, command, null, null, Map.of(), Map.of(), baseUrl,
+        return new AppSpec(name, command, null, null, Map.of(), Map.of(), Map.of(), baseUrl,
                 new HealthCheck(HealthCheck.Kind.HTTP, baseUrl.resolve("/"), healthTimeout, Duration.ofMillis(25)),
                 Duration.ofSeconds(BOUND_SECONDS), List.of());
     }

@@ -21,6 +21,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    services:
+      mysql:
+        image: mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --protocol=tcp --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -34,3 +47,7 @@ jobs:
 
       - name: Build and test
         run: mvn -B verify
+        env:
+          ATO_TEST_MYSQL_URL: jdbc:mysql://127.0.0.1:3306/
+          ATO_TEST_MYSQL_USER: root
+          ATO_TEST_MYSQL_PASSWORD: ""

@@ -38,7 +38,7 @@ public final class FakeApps {
 
     public static AppSpec appWithHealthTimeout(String name, Duration healthTimeout, String... dependsOn) {
         URI url = URI.create("http://test/" + name);
-        return new AppSpec(name, List.of(name), null, null, Map.of(), Map.of(), URI.create("http://test"),
+        return new AppSpec(name, List.of(name), null, null, Map.of(), Map.of(), Map.of(), URI.create("http://test"),
                 new HealthCheck(HealthCheck.Kind.HTTP, url, healthTimeout, Duration.ofMillis(5)),
                 Duration.ofSeconds(1), List.of(dependsOn));
     }
@@ -54,7 +54,7 @@ public final class FakeApps {
                     }
                     return ok;
                 },
-                new AppEnvironment(new DotenvParser(), Map.of(), UnaryOperator.identity()),
+                new AppEnvironment(new DotenvParser(), Map.of(), UnaryOperator.identity(), true),
                 new AppEventsPort() {
                     @Override
                     public void starting(AppSpec app) {

@@ -126,7 +126,8 @@ apps:
 - Environment, lowest to highest precedence: the inherited environment, `envFile`,
   `environment`, `dbEnv`. Nothing overrides `dbEnv`. This is the reverse of
   `execCmd`, where the parent environment wins. `dbEnv` maps an environment key to
-  a database name and is written as given for now.
+  a database name. It is written as given, unless `--worker` renames it (see
+  [Parallel Workers and Databases](#parallel-workers-and-databases)).
 - An app starts when every app in its `dependsOn` is healthy, and apps with no
   pending dependency start in parallel. Stop runs in reverse order, in parallel
   within a level. ato sends SIGTERM to the whole process tree, then SIGKILL to what
@@ -141,6 +142,136 @@ apps:
   prints one `[engine:error]` line and makes the exit code non-zero. The run is
   not interrupted.
 - Output lines carry the prefix `[<name>] `. `--no-api` starts none of the apps.
+
+## Parallel Workers and Databases
+
+Parallel workers cannot share one database, because fixtures truncate tables and use
+fixed ids. `--worker <n>` gives each worker its own copy of every database listed
+under `databases`, in one MySQL instance. Without `--worker`, every name stays as it is.
+
+```yaml
+mysql:
+  jdbcUrl: jdbc:mysql://${DB_HOST}:3306/
+  username: ${DB_USER}
+  password: ${DB_PASSWORD}
+  replicaToPrimary: true
+databases:
+  orders:
+    initSql: [db/orders/schema.sql, db/orders/seed]
+  billing:
+    initSql: [db/billing]
+database:
+  targets:
+    orders:
+      jdbcUrl: jdbc:mysql://${DB_HOST}:3306/orders
+apps:
+  orders:
+    command: [/opt/orders/server]
+    baseUrl: http://localhost:8081
+    environment: { ORDERS_DB_HOST: "${DB_HOST}:3306", ORDERS_REPLICA_HOST: "replica:3306" }
+    dbEnv: { ORDERS_DB_NAME: orders, ORDERS_REPLICA_DB_NAME: orders }
+    replicaEnv: { ORDERS_REPLICA_HOST: ORDERS_DB_HOST }
+```
+
+```bash
+java -jar api-test-orchestrator.jar --config ato.yml --worker 3 features/
+java -jar api-test-orchestrator.jar --config ato.yml --worker 3 --drop-worker-databases
+```
+
+- `mysql` is the connection used to create and drop databases. Its user needs
+  privileges to create, read and drop `<name>_tpl`, `<name>_w<n>` and `ato_meta`, and
+  to take MySQL locks.
+- `initSql` lists files or directories, loaded in the listed order. A directory loads
+  its `*.sql` files in file name order, without subdirectories. Each file is sent as
+  one multi-statement request into an empty database, so it must fit in
+  `max_allowed_packet`. A file with `USE`, `CREATE DATABASE`, `DROP DATABASE` or
+  `DELIMITER` is refused before anything is loaded. A load that still leaves another
+  database as the current one fails and is not recorded.
+- ato loads each `initSql` into the template `<name>_tpl` once per MySQL instance and
+  records a SHA-256 of the file names, contents and logical names in
+  `ato_meta.templates`. A start with the same sources reuses it, and a changed source
+  reloads it. Do not run suites against a template.
+- `--worker n` drops and recreates `<name>_w<n>` as a copy of the template on every
+  start: tables from `SHOW CREATE TABLE` (indexes, foreign keys, generated columns,
+  `AUTO_INCREMENT` counters), then the rows, then views and triggers. A template with
+  stored routines or events is refused. Workers that start together take turns on a
+  MySQL lock per logical database, so the template loads once.
+- A worker number is used by one process at a time. The process holds a MySQL lock
+  for `<name>_w<n>` until it ends, and MySQL releases it if the process dies. A second
+  start or `--drop-worker-databases` on the same number fails at once and leaves the
+  databases as they are. Two suites that share one MySQL need disjoint worker numbers.
+- `initSql` may qualify names with a logical database, as `orders.items` in a foreign
+  key, view or trigger of `billing`. ato loads those names as the template of that
+  database and clones them as the worker's database, so the logical databases are
+  never read or written. List a database after the databases it references. Write
+  `name.table` without spaces around the dot. A template with a table or view named
+  like a logical database, or with a view, foreign key or trigger that still names
+  one, is refused.
+- ato never creates, changes or drops the logical database `<name>`. Logical names
+  must not end in `_w<digits>` or `_tpl`, and `ato_meta` is reserved. Worker numbers
+  are 0 or more. `--drop-worker-databases` drops only that worker's databases and
+  exits without running.
+- The worker name reaches `dbEnv` values, `database` targets whose JDBC URL names
+  exactly a logical database, `execCmd` children, which get the `dbEnv` of all apps
+  below the `env` option of the call, and the SQL that features run through `dbQuery`
+  and `dbUpdate`. There, `orders.items` becomes `orders_w3.items` for each configured
+  logical name. String literals, comments and a column such as `x.orders.id` are left
+  alone. `insertSafe` and `truncateTable` take plain table names. `ato.dbName('orders')`
+  returns `orders_w3` for SQL built with `'delete from ' + ato.dbName('orders') + '.items'`.
+- `dbEnv` and `replicaEnv` belong to `apps` and to the legacy `api` key. With
+  `--worker`, ato warns for each started app without `dbEnv`, because that app keeps
+  using the logical databases, which every worker shares. Two apps that map one key to
+  different databases are refused when `--worker` renames either of them.
+- `replicaEnv` maps a replica key to the primary key whose final value it copies, such
+  as host, user and password. It applies to apps and to `execCmd` children while
+  `mysql.replicaToPrimary` is `true` (default), and is ignored when `false`. A copied
+  key without a value fails an app's start and is skipped for an `execCmd` child. List
+  the replica database name in `dbEnv`, so it gets the worker name either way. `database`
+  targets have no replica mapping. A suite that calls `MASTER_POS_WAIT` through a replica
+  target gets `NULL` from a server that is not a replica, so it needs a real replica.
+- Hardcoded JDBC URLs in features and server-wide state (`SET GLOBAL`, named locks,
+  `MASTER_POS_WAIT`, `performance_schema`) are shared by every worker in one instance.
+  A suite that depends on them needs one MySQL instance per worker, see below. ato then
+  leaves every name alone: leave out `databases`, or run without `--worker`.
+- Without this CLI, set `-Dato.worker=<n>` so that facades use the same names.
+- Tests against a real MySQL run when `ATO_TEST_MYSQL_URL` is set, with
+  `ATO_TEST_MYSQL_USER` and `ATO_TEST_MYSQL_PASSWORD`. CI sets them from a MySQL
+  service container.
+
+### One MySQL per Worker
+
+`docker/per-worker-mysql/compose.yml` starts a primary and a real replica per worker.
+Each worker is a Compose project with its own network, on which the services answer
+to the names `mysql` and `mysql-replica`, so suites keep their host names, ports,
+database names and credentials, and no SQL is rewritten. The data directories are in
+tmpfs. Both nodes load the seed files in `ATO_INITDB_DIR` into `ATO_MYSQL_DATABASE`,
+then the `replica-setup` service starts replication, with
+`docker/per-worker-mysql/replica-setup.sh` or the script in `ATO_REPLICA_SETUP`.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `ATO_INITDB_DIR` | required | directory with the seed `.sql` files, loaded by both nodes |
+| `ATO_MYSQL_DATABASE` | required | database the seed files load into |
+| `ATO_MYSQL_ROOT_PASSWORD` | empty | root password of both nodes, for throwaway databases only |
+| `ATO_LANG` | `C.UTF-8` | `LANG` of both nodes |
+| `ATO_MYSQL_IMAGE` | `mysql:8.0` | image of all three services |
+| `ATO_REPLICA_SETUP` | `replica-setup.sh` | script run by `replica-setup`, which gets `MYSQL_ROOT_PASSWORD` and `MYSQL_DATABASE` |
+
+Server configuration and extra mounts go in a second Compose file, for example a
+`conf.d` directory on `mysql` and `mysql-replica` and schema directories on
+`replica-setup`.
+
+```bash
+export ATO_INITDB_DIR=$PWD/db/seed ATO_MYSQL_DATABASE=orders
+docker compose -f docker/per-worker-mysql/compose.yml -p ato-w3 up -d --wait mysql mysql-replica
+docker compose -f docker/per-worker-mysql/compose.yml -p ato-w3 run --rm replica-setup
+docker compose -f docker/per-worker-mysql/compose.yml -p ato-w3 down -v
+```
+
+Run the suite container with `--network ato-w3_default` and without `--worker`.
+Each start initializes the data directories and loads the seed again. Copying a
+seeded data directory into tmpfs instead is not provided. The default script
+reads `SHOW BINARY LOG STATUS` and falls back to `SHOW MASTER STATUS`.
 
 ## Restarting a Mock on the Same Port
 

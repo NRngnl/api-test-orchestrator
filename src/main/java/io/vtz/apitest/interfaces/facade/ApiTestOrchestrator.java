@@ -1,14 +1,17 @@
 package io.vtz.apitest.interfaces.facade;
 
+import io.vtz.apitest.application.port.DatabasePort;
 import io.vtz.apitest.application.service.ChecksumService;
 import io.vtz.apitest.application.service.DateFactory;
 import io.vtz.apitest.application.service.DotenvParser;
 import io.vtz.apitest.application.service.FixtureRowPreparer;
 import io.vtz.apitest.application.service.IdentifierFactory;
+import io.vtz.apitest.domain.db.DatabaseNames;
 import io.vtz.apitest.domain.db.DatabaseTarget;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.infrastructure.config.FrameworkConfigLoader;
 import io.vtz.apitest.infrastructure.db.DatabaseGatewayRegistry;
+import io.vtz.apitest.infrastructure.db.QualifierRewritingDatabase;
 import io.vtz.apitest.infrastructure.karate.KarateMockServerRegistry;
 import io.vtz.apitest.infrastructure.process.ProcessCommandRunner;
 import io.vtz.apitest.interfaces.cli.ApiLogFormatter;
@@ -21,11 +24,13 @@ import java.util.Set;
 
 public class ApiTestOrchestrator implements AutoCloseable {
     public static final String CONFIG_PROPERTY = "ato.config";
+    public static final String WORKER_PROPERTY = "ato.worker";
     private static final String CONFIG_ENVIRONMENT_VARIABLE = "ATO_CONFIG";
     private static final KarateMockServerRegistry PROCESS_MOCK_SERVERS = new KarateMockServerRegistry();
     private static final DatabaseGatewayRegistry PROCESS_DATABASE_GATEWAYS = new DatabaseGatewayRegistry();
 
     private final FrameworkConfig config;
+    private final DatabaseNames databaseNames;
     private final Map<String, DatabaseFacade> databaseFacades;
     private final MockServerFacade mockServerFacade;
     private final DateFactory dateFactory;
@@ -36,16 +41,22 @@ public class ApiTestOrchestrator implements AutoCloseable {
     private final FeatureBridge featureBridge;
 
     public ApiTestOrchestrator(FrameworkConfig config) {
+        this(config, workerFromProperty());
+    }
+
+    public ApiTestOrchestrator(FrameworkConfig config, Integer worker) {
         this.config = config;
+        this.databaseNames = config.toDatabaseNames(worker);
         this.identifierFactory = new IdentifierFactory();
-        this.databaseFacades = createDatabaseFacades(config, identifierFactory);
+        this.databaseFacades = createDatabaseFacades(config, databaseNames, identifierFactory);
         this.mockServerFacade = new MockServerFacade(PROCESS_MOCK_SERVERS, config.toMockStopMode(), config.toMockKeepAlive());
         this.dateFactory = new DateFactory();
         this.checksumService = new ChecksumService();
         this.processFacade = new ProcessFacade(
                 new ProcessCommandRunner(),
                 new DotenvParser(),
-                new ApiLogFormatter(config.logging));
+                new ApiLogFormatter(config.logging),
+                effective -> config.toChildDatabaseEnv(databaseNames, effective));
         this.appsFacade = new AppsFacade(config::toAppSpecs);
         this.featureBridge = new FeatureBridge(
                 databaseFacades,
@@ -55,6 +66,18 @@ public class ApiTestOrchestrator implements AutoCloseable {
                 identifierFactory,
                 checksumService,
                 processFacade);
+    }
+
+    public static Integer workerFromProperty() {
+        String value = System.getProperty(WORKER_PROPERTY);
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(value.trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(WORKER_PROPERTY + " must be a whole number: " + value, e);
+        }
     }
 
     public static String configPathFromEnvironment() {
@@ -109,6 +132,10 @@ public class ApiTestOrchestrator implements AutoCloseable {
         return databaseFacades.keySet();
     }
 
+    public String dbName(String logicalName) {
+        return databaseNames.physical(logicalName);
+    }
+
     public MockServerFacade mocks() {
         return mockServerFacade;
     }
@@ -148,11 +175,13 @@ public class ApiTestOrchestrator implements AutoCloseable {
         return databaseFacade == null && !databaseFacades.isEmpty() ? databaseFacades.values().iterator().next() : databaseFacade;
     }
 
-    private static Map<String, DatabaseFacade> createDatabaseFacades(FrameworkConfig config, IdentifierFactory identifierFactory) {
+    private static Map<String, DatabaseFacade> createDatabaseFacades(
+            FrameworkConfig config, DatabaseNames names, IdentifierFactory identifierFactory) {
         Map<String, DatabaseFacade> facades = new LinkedHashMap<>();
-        for (Map.Entry<String, DatabaseTarget> entry : config.toDatabaseTargets().entrySet()) {
+        for (Map.Entry<String, DatabaseTarget> entry : config.toDatabaseTargets(names).entrySet()) {
+            DatabasePort gateway = PROCESS_DATABASE_GATEWAYS.acquire(entry.getValue());
             facades.put(entry.getKey(), new DatabaseFacade(
-                    PROCESS_DATABASE_GATEWAYS.acquire(entry.getValue()),
+                    names.perWorker() ? new QualifierRewritingDatabase(gateway, names.physicalByLogical()) : gateway,
                     new FixtureRowPreparer(config.toFixturePolicy(entry.getKey()), identifierFactory::randomString)));
         }
         return Collections.unmodifiableMap(facades);
