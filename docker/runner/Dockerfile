@@ -1,4 +1,4 @@
-FROM public.ecr.aws/amazoncorretto/amazoncorretto:25.0.5-al2023-headless@sha256:636fbee8c45537f5067e40457af93dbed3f9d55036a362c74123e12ff8d9983d
+FROM public.ecr.aws/amazoncorretto/amazoncorretto:27.0.1-al2023-headless@sha256:a4dfd6e0c157729142e7de3979470f48fe2337f36e1d25881e320524f1fb5faa
 
 ARG ORCHESTRATOR_VERSION
 ARG MYSQL_CONNECTOR_VERSION=26.10.0
