@@ -26,8 +26,7 @@ final class MockPortProbe {
 
     static boolean hasActiveListener(int port) {
         try (SocketChannel probe = SocketChannel.open()) {
-            probe.socket().connect(new InetSocketAddress("127.0.0.1", port), CONNECT_TIMEOUT_MILLIS);
-            return true;
+            return connectsToListener(probe, port);
         } catch (IOException e) {
             return false;
         }
@@ -35,12 +34,17 @@ final class MockPortProbe {
 
     static boolean isConnectRefused(int port) {
         try (SocketChannel probe = SocketChannel.open()) {
-            probe.socket().connect(new InetSocketAddress("127.0.0.1", port), CONNECT_TIMEOUT_MILLIS);
-            return false;
+            return !connectsToListener(probe, port);
         } catch (ConnectException e) {
             return true;
         } catch (IOException e) {
             return false;
         }
+    }
+
+    static boolean connectsToListener(SocketChannel probe, int port) throws IOException {
+        probe.socket().setSoLinger(true, 0);
+        probe.socket().connect(new InetSocketAddress("127.0.0.1", port), CONNECT_TIMEOUT_MILLIS);
+        return probe.socket().getLocalPort() != port;
     }
 }

@@ -128,6 +128,22 @@ than that.
 If the port is still held after the wait, `stop` throws and the mock is dropped
 from the registry.
 
+On Linux, ato binds a placeholder socket to each fixed mock port when a mock
+first uses it and keeps it until the process exits. Without it, an outbound
+connection from the same host, or one of ato's own connect probes, can take the
+port as its local port while no mock listens. The kernel then keeps the port
+for about 60 seconds, so the next start waits and can fail with
+`still in use after 70000ms`. The placeholder never listens, so connections to
+the port are refused and the mock binds next to it. While ato runs, other
+processes cannot listen on that port without `SO_REUSEADDR`. Dynamic ports are
+not reserved. If another socket holds the port when a mock starts, ato logs a
+warning and reserves the port again when the mock stops.
+
+The placeholder exists only after the first start on a port. In CI, also keep
+fixed mock ports out of the kernel's ephemeral range
+(`net.ipv4.ip_local_port_range`), or reserve them, for example with
+`docker run --sysctl net.ipv4.ip_local_reserved_ports=<ports>`.
+
 Features read both settings through `ApiTestOrchestrator.fromEnvironment()`, so
 they come from the config file described in
 [Where Feature Config Comes From](#where-feature-config-comes-from).

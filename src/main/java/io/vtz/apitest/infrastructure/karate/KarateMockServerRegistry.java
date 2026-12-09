@@ -21,6 +21,7 @@ public class KarateMockServerRegistry implements MockServerPort {
     private volatile long stopAllGeneration;
     private final ConcurrentMap<Integer, ReentrantLock> portLocks = new ConcurrentHashMap<>();
     private final MockPortGate ports;
+    private final MockPortReservations reservations = new MockPortReservations();
 
     public KarateMockServerRegistry() {
         this(new MockPortGate());
@@ -38,6 +39,7 @@ public class KarateMockServerRegistry implements MockServerPort {
         ReentrantLock portLock = portLockFor(spec.port());
         portLock.lock();
         try {
+            reservations.reserve(spec.port());
             List<Entry> superseded;
             long generation;
             synchronized (this) {
@@ -73,7 +75,7 @@ public class KarateMockServerRegistry implements MockServerPort {
             }
             RunningMockServer running = new RunningMockServer(
                     UUID.randomUUID().toString(), spec.feature(), server.getPort(), server.isSsl(), server.getUrl());
-            entry = new Entry(server, running, spec.stopMode());
+            entry = new Entry(server, running, spec.stopMode(), spec.port() != 0);
             servers.put(running.id(), entry);
         }
         if (!spec.keepAlive()) {
@@ -177,6 +179,9 @@ public class KarateMockServerRegistry implements MockServerPort {
                 entry.server().stopAsync();
                 ports.awaitListenerGone(port);
             }
+            if (entry.fixedPort()) {
+                reservations.reserve(port);
+            }
         } finally {
             ports.unmarkClosing(port);
         }
@@ -240,6 +245,6 @@ public class KarateMockServerRegistry implements MockServerPort {
         return false;
     }
 
-    private record Entry(MockServer server, RunningMockServer running, StopMode stopMode) {
+    private record Entry(MockServer server, RunningMockServer running, StopMode stopMode, boolean fixedPort) {
     }
 }
