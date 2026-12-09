@@ -3,6 +3,7 @@ package io.vtz.apitest.infrastructure.karate;
 import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
 import io.vtz.apitest.domain.mock.StopMode;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -34,10 +35,12 @@ class FixedPortRestartStressTest {
     private static final int KEEP_ALIVE_CONNECTIONS = 3;
     private static final int THREAD_SLACK = 3;
     private static final long THREAD_SETTLE_MILLIS = 40_000;
+    private static final Duration CLIENT_SHUTDOWN = Duration.ofSeconds(10);
     private static final String FEATURE = Path.of("src/test/resources/mock/stress-mock.feature").toAbsolutePath().toString();
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    @Timeout(value = 5, unit = TimeUnit.MINUTES, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void twoHundredStopStartCyclesOnOneFixedPortNeverFailToBindAndLeaveNoThreadsBehind(boolean keepAlive) throws Exception {
         int port = availablePort();
         KarateMockServerRegistry registry = new KarateMockServerRegistry();
@@ -88,8 +91,9 @@ class FixedPortRestartStressTest {
             failures.add((causedByBind(e) ? "BindException: " : "other: ") + e);
             return 0;
         }
-        try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(5)).build()) {
+        HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(5)).build();
+        try {
             List<CompletableFuture<HttpResponse<String>>> parallelRequests = IntStream.range(0, KEEP_ALIVE_CONNECTIONS)
                     .mapToObj(i -> client.sendAsync(get(port, "/health"), HttpResponse.BodyHandlers.ofString()))
                     .toList();
@@ -106,6 +110,11 @@ class FixedPortRestartStressTest {
             int timeWaitSockets = timeWaitSockets(port);
             inFlight.handle((response, error) -> null).get(10, TimeUnit.SECONDS);
             return timeWaitSockets;
+        } finally {
+            client.shutdownNow();
+            if (!client.awaitTermination(CLIENT_SHUTDOWN)) {
+                failures.add("other: HTTP client did not terminate within " + CLIENT_SHUTDOWN);
+            }
         }
     }
 
