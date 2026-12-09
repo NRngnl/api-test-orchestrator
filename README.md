@@ -159,6 +159,39 @@ java -jar target/api-test-orchestrator-0.1.0-SNAPSHOT.jar \
   /tests/create_case.feature
 ```
 
+## JVM Thread Footprint
+
+The CLI sets `io.netty.eventLoopThreads` to `2` before Karate loads Netty, unless
+the property is already set. Karate gives every mock its own Netty worker group,
+sized at twice the processor count by default, so on a 10-core host each live mock
+can hold 20 worker threads.
+
+Override it with `JAVA_OPTS`, which the runner image entrypoint passes to `java`:
+`JAVA_OPTS="-Dio.netty.eventLoopThreads=N"`. A `-D` on the `java` command line or
+in `JAVA_TOOL_OPTIONS` also wins. If your code starts Karate without this CLI,
+ato does not set the property, so set it yourself before Karate starts.
+
+Measured in the runner image on a 10-core host (median of 3 runs; 4 parallel
+features, 40 mocks, 8 requests per mock, 100 ms response delay):
+
+| Setting | Peak threads | Median threads | Netty workers at peak | Wall time |
+| --- | --- | --- | --- | --- |
+| Netty default (2 x cores) | 131 | 74 | 80 | 11.14 s |
+| ato default (`2`) | 76 | 57.5 | 24 | 11.21 s |
+| ato default plus `-XX:ActiveProcessorCount=2` | 50 | 43 | 16 | 11.15 s |
+
+The wall time differences (at most 0.07 s) are inside the spread (0.16 s). The
+suite waits on the delayed responses and the JVM used 0.56 to 0.70 of one core.
+
+`-XX:ActiveProcessorCount=2` in `JAVA_OPTS` is optional. It lowers every thread
+count the JVM sizes from the processor count, including the virtual-thread
+scheduler (11 carrier threads at peak, 3 with the option). The CLI does not set
+it, because it changes `Runtime.availableProcessors()` for the whole JVM and so
+limits the scheduler that runs parallel Karate features. Without
+response delay (320 mocks, 30 requests each, `karate.threads: 4`) the JVM used 5.8
+cores on average, 3.8 with the option, and the wall time went from 6.93 s to 7.30 s
+(median of 3 runs).
+
 ## API JSON Log Colors
 
 API stdout lines that parse as JSON can be colorized by log level. Configure the

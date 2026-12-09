@@ -26,6 +26,9 @@ import java.util.concurrent.Callable;
         version = "0.1.0",
         description = "Run API scenario tests with API monitoring, mock support, DB fixtures, and log filtering.")
 public class ApiTestOrchestratorCli implements Callable<Integer> {
+    static final String NETTY_EVENT_LOOP_THREADS_PROPERTY = "io.netty.eventLoopThreads";
+    static final String DEFAULT_NETTY_EVENT_LOOP_THREADS = "2";
+
     @Option(names = {"-c", "--config"}, description = "YAML, JSON, or TOML config file")
     Path configPath;
 
@@ -51,8 +54,13 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     List<String> paths = new ArrayList<>();
 
     public static void main(String[] args) {
+        capNettyEventLoopThreads();
         int exitCode = new CommandLine(new ApiTestOrchestratorCli()).execute(args);
         System.exit(exitCode);
+    }
+
+    static void capNettyEventLoopThreads() {
+        System.getProperties().putIfAbsent(NETTY_EVENT_LOOP_THREADS_PROPERTY, DEFAULT_NETTY_EVENT_LOOP_THREADS);
     }
 
     @Override
