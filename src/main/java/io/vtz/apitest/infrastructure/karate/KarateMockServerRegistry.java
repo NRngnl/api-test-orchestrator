@@ -173,6 +173,7 @@ public class KarateMockServerRegistry implements MockServerPort {
     private void stopListener(Entry entry) {
         int port = entry.running().port();
         try {
+            MockWorkerShutdown.closeListenerThenQuietWorkers(entry.server());
             if (entry.stopMode() == StopMode.WAIT) {
                 entry.server().stopAndWait();
             } else {
@@ -192,7 +193,7 @@ public class KarateMockServerRegistry implements MockServerPort {
         return entry == null ? null : entry.running().port();
     }
 
-    private synchronized MockServer serverOnPort(int port) {
+    synchronized MockServer serverOnPort(int port) {
         return servers.values().stream()
                 .filter(entry -> entry.running().port() == port)
                 .findFirst()
