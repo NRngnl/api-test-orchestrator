@@ -65,6 +65,7 @@ public class KarateCoreRunner implements KarateRunnerPort {
                 result.getScenarioCount(),
                 result.getPassedCount(),
                 result.getFailedCount(),
-                Duration.ofMillis(result.getDurationMillis()));
+                Duration.ofMillis(result.getDurationMillis()),
+                result.getFeature().getResource().getPath());
     }
 }

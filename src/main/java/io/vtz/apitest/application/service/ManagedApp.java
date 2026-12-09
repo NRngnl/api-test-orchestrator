@@ -8,6 +8,7 @@ import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.app.HealthCheck;
 import io.vtz.apitest.domain.process.ApiProcessSpec;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -67,8 +68,8 @@ final class ManagedApp {
         return false;
     }
 
-    int stop() {
-        return process.stop(spec.stopGrace());
+    int stop(Duration grace) {
+        return process.stop(grace);
     }
 
     Optional<AppCrash> crash() {

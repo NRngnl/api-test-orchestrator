@@ -3,6 +3,7 @@ package io.vtz.apitest.application.service;
 import io.vtz.apitest.application.port.ApiProcessPort;
 import io.vtz.apitest.application.port.AppEventsPort;
 import io.vtz.apitest.application.port.HealthProbePort;
+import io.vtz.apitest.application.port.ShutdownPort;
 import io.vtz.apitest.domain.app.AppGraph;
 import io.vtz.apitest.domain.app.AppSpec;
 
@@ -16,21 +17,25 @@ public final class AppLauncher {
     private final HealthProbePort probe;
     private final AppEnvironment environment;
     private final AppEventsPort events;
+    private final ShutdownPort shutdown;
 
     public AppLauncher(
             Supplier<ApiProcessPort> processes,
             HealthProbePort probe,
             AppEnvironment environment,
-            AppEventsPort events) {
+            AppEventsPort events,
+            ShutdownPort shutdown) {
         this.processes = processes;
         this.probe = probe;
         this.environment = environment;
         this.events = events;
+        this.shutdown = shutdown;
     }
 
     public RunningApps start(List<AppSpec> specs) {
         List<AppSpec> order = AppGraph.startOrder(specs);
         RunningApps running = new RunningApps(order, events);
+        running.stopOnShutdown(shutdown);
         AtomicBoolean aborted = new AtomicBoolean();
         try {
             DependencyRunner.run(order, AppSpec::dependsOn, spec -> {

@@ -17,7 +17,7 @@ class ProgressLineFormatterTest {
 
     @Test
     void formatsFeatureProgressLinesForParallelRunnerParsing() {
-        FeatureRunResult result = new FeatureRunResult("sample.feature", 3, 2, 1, Duration.ofMillis(1234));
+        FeatureRunResult result = new FeatureRunResult("sample.feature", 3, 2, 1, Duration.ofMillis(1234), null);
 
         assertEquals(
                 "❌ sample.feature scenarios: 3 | passed: 2 | failed: 1 | time: 1.234",

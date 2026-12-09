@@ -142,6 +142,7 @@ apps:
   prints one `[engine:error]` line and makes the exit code non-zero. The run is
   not interrupted.
 - Output lines carry the prefix `[<name>] `. `--no-api` starts none of the apps.
+- On SIGTERM or SIGINT (CI cancel, `docker stop`), ato stops every started app's process tree and every mock once, within 20 seconds, then the JVM exits. Apps stop in parallel with a grace of at most 2 seconds, whatever `stopGraceSeconds` says, and are then killed.
 
 ## Parallel Workers and Databases
 
@@ -272,6 +273,50 @@ Run the suite container with `--network ato-w3_default` and without `--worker`.
 Each start initializes the data directories and loads the seed again. Copying a
 seeded data directory into tmpfs instead is not provided. The default script
 reads `SHOW BINARY LOG STATUS` and falls back to `SHOW MASTER STATUS`.
+
+## Splitting a Suite
+
+`--shard k/n` runs shard `k` of `n` (1-based) of the feature files, so CI can split a
+suite across runners. `--threads <n>` overrides `karate.threads`.
+
+```bash
+java -jar api-test-orchestrator.jar --config ato.yml --shard 2/4 \
+  --timings timings.json --write-timings timings.json --threads 4 features/
+```
+
+- The shard takes the feature files the CLI would pass to Karate: positional paths,
+  or `karate.defaultPaths`. Directories are walked, and a `:<line>` selector is dropped,
+  so the whole file runs. `classpath:` paths are refused, because they cannot be listed.
+- Features are assigned longest first: each goes to the shard with the least total
+  duration so far. A feature missing from `--timings` counts as the median of the known
+  durations, or 1 second when the file is absent or empty. Ties go to the lowest shard
+  number, and equal durations are ordered by path, so every runner computes the same split.
+  Every feature lands in exactly one shard.
+- A shard with no features prints `[engine] shard k/n has no features to run` and exits 0.
+- `--timings` is a JSON object of path to seconds, with paths relative to the working
+  directory and `/` separators (a path outside it stays absolute):
+  `{"features/a.feature": 12.5, "features/b.feature": 3.0}`.
+- `--write-timings` merges the durations of the features that ran into that file after
+  the run. Features that ran replace their entries and the others stay. Keys are sorted
+  and the layout is fixed, so the same results give the same bytes.
+- With `--shard` or `--worker`, the Karate output directory gets a suffix, such as
+  `target/karate-reports/shard-2-of-4`, `.../worker-3` or `.../shard-2-of-4-worker-3`,
+  so parallel runs on one machine do not overwrite each other.
+
+A shard writes only its own features. Upload each shard's file and combine them with
+`jq -S -s add shard-*.json > timings.json` for the next run. Example matrix:
+
+```yaml
+strategy:
+  matrix:
+    shard: [1, 2, 3, 4]
+steps:
+  - run: >
+      java -jar api-test-orchestrator.jar --config ato.yml
+      --shard ${{ matrix.shard }}/4
+      --timings timings.json --write-timings timings-${{ matrix.shard }}.json
+      features/
+```
 
 ## Restarting a Mock on the Same Port
 

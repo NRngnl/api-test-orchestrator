@@ -192,7 +192,9 @@ class AppLauncherLiveTest {
             }
         };
         return new AppLauncher(ApiProcessSupervisor::new, probe,
-                new AppEnvironment(new DotenvParser(), inherited, UnaryOperator.identity(), true), events);
+                new AppEnvironment(new DotenvParser(), inherited, UnaryOperator.identity(), true), events,
+                action -> () -> {
+                });
     }
 
     private static AppSpec http(String name, int port, List<String> command, Duration healthTimeout) {

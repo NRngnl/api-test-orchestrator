@@ -102,6 +102,28 @@ class AppLauncherTest {
     }
 
     @Test
+    void shutdownStopsAllAppsTogetherWithAShortGraceWhateverTheirStopGrace() {
+        Duration longGrace = Duration.ofMinutes(5);
+        CountDownLatch allStopping = new CountDownLatch(3);
+        fake.onStop = name -> {
+            allStopping.countDown();
+            if (!awaitQuietly(allStopping, BOUND_SECONDS)) {
+                fake.log.add("stalled:" + name);
+            }
+        };
+        fake.launcher().start(List.of(
+                FakeApps.appWithStopGrace("db", longGrace),
+                FakeApps.appWithStopGrace("api", longGrace, "db"),
+                FakeApps.appWithStopGrace("web", longGrace, "api")));
+
+        fake.shutdownActions.getFirst().run();
+
+        assertNoEntryStartsWith("stalled:");
+        assertEquals(3, fake.graces.size());
+        fake.graces.values().forEach(grace -> assertTrue(grace.compareTo(Duration.ofSeconds(10)) < 0, grace.toString()));
+    }
+
+    @Test
     void appThatExitsBeforeHealthyFailsFastWithNameCodeAndLastOutput() {
         fake.healthy = name -> false;
         fake.outputOnStart.put("billing", "listen failed");

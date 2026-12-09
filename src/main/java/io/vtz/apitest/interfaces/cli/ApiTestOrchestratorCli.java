@@ -2,6 +2,7 @@ package io.vtz.apitest.interfaces.cli;
 
 import io.vtz.apitest.application.port.ApiProcessPort;
 import io.vtz.apitest.application.port.KarateRunnerPort;
+import io.vtz.apitest.application.port.ShutdownPort;
 import io.vtz.apitest.application.port.WorkerDatabasePort;
 import io.vtz.apitest.application.service.AppEnvironment;
 import io.vtz.apitest.application.service.AppLauncher;
@@ -14,6 +15,7 @@ import io.vtz.apitest.application.usecase.SuiteOutcome;
 import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.db.DatabaseNames;
 import io.vtz.apitest.domain.db.DatabaseTarget;
+import io.vtz.apitest.domain.shard.ShardSpec;
 import io.vtz.apitest.domain.test.TestRunRequest;
 import io.vtz.apitest.domain.test.TestRunResult;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
@@ -23,6 +25,7 @@ import io.vtz.apitest.infrastructure.karate.FeatureFileLocator;
 import io.vtz.apitest.infrastructure.karate.KarateCoreRunner;
 import io.vtz.apitest.infrastructure.process.ApiProcessSupervisor;
 import io.vtz.apitest.infrastructure.process.HealthProbe;
+import io.vtz.apitest.infrastructure.process.JvmShutdown;
 import io.vtz.apitest.interfaces.facade.ApiTestOrchestrator;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -75,6 +78,18 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     @Option(names = "--drop-worker-databases", description = "Drop the databases of --worker and exit without running")
     boolean dropWorkerDatabases;
 
+    @Option(names = "--threads", description = "Parallel feature threads, overrides karate.threads")
+    Integer threads;
+
+    @Option(names = "--shard", converter = ShardSpecConverter.class, description = "Run shard k of n (1-based) of the feature files, balanced by --timings")
+    ShardSpec shard;
+
+    @Option(names = "--timings", description = "JSON file of feature durations in seconds, used to balance --shard")
+    Path timingsPath;
+
+    @Option(names = "--write-timings", description = "After the run, merge the feature durations into this JSON file")
+    Path writeTimingsPath;
+
     @Parameters(arity = "0..*", description = "Scenario feature paths")
     List<String> paths = new ArrayList<>();
 
@@ -83,6 +98,8 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     Supplier<ApiProcessPort> processes = ApiProcessSupervisor::new;
 
     Function<DatabaseTarget, WorkerDatabasePort> workerDatabasePorts = MysqlWorkerDatabases::new;
+
+    ShutdownPort shutdown = new JvmShutdown();
 
     public static void main(String[] args) {
         capNettyEventLoopThreads();
@@ -99,6 +116,24 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         FrameworkConfig config = loadConfig();
         applyOverrides(config);
         TestRunRequest request = config.toTestRunRequest(paths);
+        if (threads != null && threads < 1) {
+            System.err.println("[engine:error] --threads must be at least 1");
+            return 1;
+        }
+        if (shard != null) {
+            List<String> selected;
+            try {
+                selected = SuiteSplit.select(request.paths(), shard, timingsPath, Path.of("").toAbsolutePath());
+            } catch (IllegalArgumentException | IOException | UncheckedIOException e) {
+                System.err.println("[engine:error] " + e.getMessage());
+                return 1;
+            }
+            if (selected.isEmpty()) {
+                System.out.println("[engine] shard " + shard + " has no features to run");
+                return 0;
+            }
+            request = request.withPaths(selected);
+        }
         warnOnParallelFalseTags(request.paths());
 
         List<AppSpec> apps;
@@ -150,14 +185,17 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         AppEnvironment environment = new AppEnvironment(
                 new DotenvParser(), System.getenv(), names::physical, config.toReplicaToPrimary());
         RunKarateSuite suite = new RunKarateSuite(
-                karateRunner, new AppLauncher(processes, new HealthProbe(), environment, events));
+                karateRunner, new AppLauncher(processes, new HealthProbe(), environment, events, shutdown));
 
         SuiteOutcome outcome;
+        Runnable unregisterMocks = shutdown.register(ApiTestOrchestrator::stopProcessMockServers);
         try {
             outcome = suite.run(request, noApi ? List.of() : apps);
         } catch (AppStartException e) {
             System.err.println("[" + e.app() + "] " + e.getMessage());
             return 1;
+        } finally {
+            unregisterMocks.run();
         }
         TestRunResult result = outcome.result();
         result.features().forEach(feature -> System.out.println(ProgressLineFormatter.featureLine(feature)));
@@ -167,7 +205,21 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         printSummary(result);
         outcome.crashes().forEach(crash -> System.out.println(
                 "[engine:error] app '" + crash.app() + "' exited with code " + crash.exitCode() + " during the run"));
-        return outcome.passed() ? 0 : 1;
+        boolean timingsWritten = recordTimings(result);
+        return outcome.passed() && timingsWritten ? 0 : 1;
+    }
+
+    private boolean recordTimings(TestRunResult result) {
+        if (writeTimingsPath == null) {
+            return true;
+        }
+        try {
+            SuiteSplit.writeTimings(writeTimingsPath, result.features(), Path.of("").toAbsolutePath());
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("[engine:error] could not write timings to " + writeTimingsPath + ": " + e.getMessage());
+            return false;
+        }
     }
 
     FrameworkConfig loadConfig() {
@@ -222,6 +274,10 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         if (noColor) {
             config.logging.colors = false;
         }
+        if (threads != null) {
+            config.karate.threads = threads;
+        }
+        config.karate.outputDir = SuiteSplit.outputDir(config.karate.outputDir, shard, worker);
     }
 
     private static void printSummary(TestRunResult result) {

@@ -24,6 +24,8 @@ public final class FakeApps {
     private static final int STOPPED_EXIT_CODE = 143;
 
     public final List<String> log = Collections.synchronizedList(new ArrayList<>());
+    public final List<Runnable> shutdownActions = Collections.synchronizedList(new ArrayList<>());
+    public final Map<String, Duration> graces = new ConcurrentHashMap<>();
     public final Map<String, Integer> exited = new ConcurrentHashMap<>();
     public final Map<String, String> outputOnStart = new ConcurrentHashMap<>();
     public volatile Predicate<String> healthy = name -> true;
@@ -41,6 +43,12 @@ public final class FakeApps {
         return new AppSpec(name, List.of(name), null, null, Map.of(), Map.of(), Map.of(), URI.create("http://test"),
                 new HealthCheck(HealthCheck.Kind.HTTP, url, healthTimeout, Duration.ofMillis(5)),
                 Duration.ofSeconds(1), List.of(dependsOn));
+    }
+
+    public static AppSpec appWithStopGrace(String name, Duration stopGrace, String... dependsOn) {
+        AppSpec base = app(name, dependsOn);
+        return new AppSpec(name, base.command(), null, null, Map.of(), Map.of(), Map.of(), base.baseUrl(),
+                base.health(), stopGrace, base.dependsOn());
     }
 
     public AppLauncher launcher() {
@@ -73,6 +81,10 @@ public final class FakeApps {
                     public void stderr(String app, String line) {
                         log.add("stderr:" + app + ":" + line);
                     }
+                },
+                action -> {
+                    shutdownActions.add(action);
+                    return () -> shutdownActions.remove(action);
                 });
     }
 
@@ -112,6 +124,7 @@ public final class FakeApps {
         @Override
         public int stop(Duration grace) {
             log.add("stop:" + name);
+            graces.put(name, grace);
             onStop.accept(name);
             log.add("stopped:" + name);
             stopped = true;

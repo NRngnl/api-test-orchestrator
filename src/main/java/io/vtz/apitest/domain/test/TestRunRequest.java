@@ -24,4 +24,9 @@ public record TestRunRequest(
         systemProperties = Map.copyOf(systemProperties == null ? Map.of() : systemProperties);
         threads = Math.max(1, threads);
     }
+
+    public TestRunRequest withPaths(List<String> newPaths) {
+        return new TestRunRequest(newPaths, tags, workingDir, configDir, outputDir, threads, outputHtml, outputJsonLines,
+                outputCucumberJson, outputJunitXml, consoleLevel, systemProperties);
+    }
 }

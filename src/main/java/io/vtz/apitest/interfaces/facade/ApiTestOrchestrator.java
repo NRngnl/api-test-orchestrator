@@ -68,6 +68,10 @@ public class ApiTestOrchestrator implements AutoCloseable {
                 processFacade);
     }
 
+    public static void stopProcessMockServers() {
+        PROCESS_MOCK_SERVERS.stopAll();
+    }
+
     public static Integer workerFromProperty() {
         String value = System.getProperty(WORKER_PROPERTY);
         if (value == null || value.isBlank()) {

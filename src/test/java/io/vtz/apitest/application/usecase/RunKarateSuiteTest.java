@@ -95,6 +95,26 @@ class RunKarateSuiteTest {
         assertEquals(List.of(), fake.log);
     }
 
+    @Test
+    void shutdownDuringTheRunStopsEachAppOnce() {
+        KarateRunnerPort karate = request -> {
+            fake.shutdownActions.getFirst().run();
+            return result(0);
+        };
+
+        new RunKarateSuite(karate, fake.launcher()).run(REQUEST, List.of(app("orders")));
+
+        assertEquals(1, fake.log.stream().filter("stop:orders"::equals).count());
+    }
+
+    @Test
+    void shutdownActionIsUnregisteredAfterANormalRun() {
+        new RunKarateSuite(request -> result(0), fake.launcher()).run(REQUEST, List.of(app("orders")));
+
+        assertEquals(List.of(), fake.shutdownActions);
+        assertEquals(1, fake.log.stream().filter("stop:orders"::equals).count());
+    }
+
     private static TestRunResult result(int failedScenarios) {
         return new TestRunResult(1, 0, 1, failedScenarios, Duration.ZERO, null, List.of(), List.of());
     }
