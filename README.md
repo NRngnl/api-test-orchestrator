@@ -15,6 +15,8 @@ It replaces process-wrapper style monitoring with a library-first design:
 - API process logs are parsed, filtered, correlated, and summarized by Java.
 - Feature files call a small facade exposed by a thin `karate-config.js`.
 
+Coding agents can load [skills/api-test-orchestrator/SKILL.md](skills/api-test-orchestrator/SKILL.md), an Agent Skill that covers setup, the facade API and common failures.
+
 ## Thin `karate-config.js`
 
 ```javascript
@@ -176,6 +178,8 @@ apps:
     dbEnv: { ORDERS_DB_NAME: orders, ORDERS_REPLICA_DB_NAME: orders }
     replicaEnv: { ORDERS_REPLICA_HOST: ORDERS_DB_HOST }
 ```
+
+The shaded JAR has no MySQL driver, so run these through the runner image or put Connector/J on the classpath (see the release section).
 
 ```bash
 java -jar api-test-orchestrator.jar --config ato.yml --worker 3 features/
