@@ -16,6 +16,16 @@ if [[ ! "$mysql_connector_version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
   exit 1
 fi
 
+mysql_connector_sha256="$(curl -fsSL "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${mysql_connector_version}/mysql-connector-j-${mysql_connector_version}.jar.sha256")"
+
+if [[ ! "$mysql_connector_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Invalid mysql-connector-j sha256: $mysql_connector_sha256" >&2
+  exit 1
+fi
+
 tmp_file="$(mktemp)"
-sed -E "s/^(ARG MYSQL_CONNECTOR_VERSION=).*/\1${mysql_connector_version}/" "$DOCKERFILE" > "$tmp_file"
+sed -E \
+  -e "s/^(ARG MYSQL_CONNECTOR_VERSION=).*/\1${mysql_connector_version}/" \
+  -e "s/^(ARG MYSQL_CONNECTOR_SHA256=).*/\1${mysql_connector_sha256}/" \
+  "$DOCKERFILE" > "$tmp_file"
 mv "$tmp_file" "$DOCKERFILE"

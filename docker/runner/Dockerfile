@@ -1,7 +1,8 @@
-FROM public.ecr.aws/amazoncorretto/amazoncorretto:25-al2023-headless
+FROM public.ecr.aws/amazoncorretto/amazoncorretto:25.0.5-al2023-headless@sha256:636fbee8c45537f5067e40457af93dbed3f9d55036a362c74123e12ff8d9983d
 
 ARG ORCHESTRATOR_VERSION
-ARG MYSQL_CONNECTOR_VERSION=26.7.0
+ARG MYSQL_CONNECTOR_VERSION=26.10.0
+ARG MYSQL_CONNECTOR_SHA256=cef70caf532833c9ab8f41f74773ce22c08bf503fad215c9c2ee1e9db87e759e
 
 WORKDIR /app
 
@@ -14,7 +15,8 @@ COPY target/api-test-orchestrator-${ORCHESTRATOR_VERSION}.jar /app/api-test-orch
 
 RUN curl -fsSL \
   "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_CONNECTOR_VERSION}/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar" \
-  -o "/app/lib/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar"
+  -o "/app/lib/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar" \
+  && echo "${MYSQL_CONNECTOR_SHA256}  /app/lib/mysql-connector-j-${MYSQL_CONNECTOR_VERSION}.jar" | sha256sum -c -
 
 COPY --chmod=755 docker/runner/entrypoint.sh /usr/local/bin/api-test-orchestrator-entrypoint
 
