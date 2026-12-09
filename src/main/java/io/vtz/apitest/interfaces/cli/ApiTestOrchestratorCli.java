@@ -1,17 +1,23 @@
 package io.vtz.apitest.interfaces.cli;
 
+import io.vtz.apitest.application.port.ApiProcessPort;
+import io.vtz.apitest.application.port.KarateRunnerPort;
+import io.vtz.apitest.application.service.AppEnvironment;
+import io.vtz.apitest.application.service.AppLauncher;
+import io.vtz.apitest.application.service.AppStartException;
+import io.vtz.apitest.application.service.DotenvParser;
 import io.vtz.apitest.application.service.ParallelFalseTagScanner;
-import io.vtz.apitest.domain.log.LogEvent;
-import io.vtz.apitest.domain.log.LogFilterRule;
-import io.vtz.apitest.domain.process.ApiProcessSpec;
+import io.vtz.apitest.application.usecase.RunKarateSuite;
+import io.vtz.apitest.application.usecase.SuiteOutcome;
+import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.test.TestRunRequest;
 import io.vtz.apitest.domain.test.TestRunResult;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.infrastructure.config.FrameworkConfigLoader;
 import io.vtz.apitest.infrastructure.karate.FeatureFileLocator;
 import io.vtz.apitest.infrastructure.karate.KarateCoreRunner;
-import io.vtz.apitest.infrastructure.log.RequestLogCorrelator;
 import io.vtz.apitest.infrastructure.process.ApiProcessSupervisor;
+import io.vtz.apitest.infrastructure.process.HealthProbe;
 import io.vtz.apitest.interfaces.facade.ApiTestOrchestrator;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -25,6 +31,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 @Command(
         name = "api-test-orchestrator",
@@ -53,11 +61,15 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     @Option(names = "--no-color", description = "Disable ANSI colors in API JSON log output")
     boolean noColor;
 
-    @Option(names = "--no-api", description = "Do not start the configured API process")
+    @Option(names = "--no-api", description = "Do not start the configured API process or apps")
     boolean noApi;
 
     @Parameters(arity = "0..*", description = "Scenario feature paths")
     List<String> paths = new ArrayList<>();
+
+    KarateRunnerPort karateRunner = new KarateCoreRunner();
+
+    Supplier<ApiProcessPort> processes = ApiProcessSupervisor::new;
 
     public static void main(String[] args) {
         capNettyEventLoopThreads();
@@ -76,35 +88,35 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         TestRunRequest request = config.toTestRunRequest(paths);
         warnOnParallelFalseTags(request.paths());
 
-        LogFilterRule filterRule = config.toLogFilterRule();
-        RequestLogCorrelator correlator = new RequestLogCorrelator();
-        ApiLogFormatter apiLogFormatter = new ApiLogFormatter(config.logging);
-        ApiProcessSpec apiSpec = noApi ? null : config.toApiProcessSpec();
-
-        try (ApiProcessSupervisor api = new ApiProcessSupervisor()) {
-            if (apiSpec != null) {
-                System.out.println("[api] starting: " + String.join(" ", apiSpec.command()));
-                api.start(apiSpec, event -> onApiLog(event, filterRule, correlator, apiLogFormatter, config.logging.failedOnly), line -> {
-                    if (!config.logging.failedOnly) {
-                        System.err.println("[api:stderr] " + line);
-                    }
-                });
-                if (!api.awaitReady(apiSpec)) {
-                    System.err.println("[api] failed to become ready: " + apiSpec.healthUrl());
-                    return 1;
-                }
-                System.out.println(ProgressLineFormatter.apiReady(apiSpec.healthUrl().toString()));
-            }
-
-            TestRunResult result = new KarateCoreRunner().run(request);
-            result.features().forEach(feature -> System.out.println(ProgressLineFormatter.featureLine(feature)));
-            if (!result.passed() && config.logging.failedOnly) {
-                System.out.println("[api] latest request logs:");
-                correlator.lastRequestLogs().forEach(event -> System.out.println(apiLogFormatter.indentedApiLine(event)));
-            }
-            printSummary(result);
-            return result.passed() ? 0 : 1;
+        List<AppSpec> apps;
+        try {
+            apps = config.toAppSpecs();
+        } catch (IllegalArgumentException e) {
+            System.err.println("[engine:error] " + e.getMessage());
+            return 1;
         }
+        ConsoleAppEvents events = new ConsoleAppEvents(
+                config.toLogFilterRule(), new ApiLogFormatter(config.logging), config.logging.failedOnly);
+        AppEnvironment environment = new AppEnvironment(new DotenvParser(), System.getenv(), UnaryOperator.identity());
+        RunKarateSuite suite = new RunKarateSuite(
+                karateRunner, new AppLauncher(processes, new HealthProbe(), environment, events));
+
+        SuiteOutcome outcome;
+        try {
+            outcome = suite.run(request, noApi ? List.of() : apps);
+        } catch (AppStartException e) {
+            System.err.println("[" + e.app() + "] " + e.getMessage());
+            return 1;
+        }
+        TestRunResult result = outcome.result();
+        result.features().forEach(feature -> System.out.println(ProgressLineFormatter.featureLine(feature)));
+        if (!outcome.passed() && config.logging.failedOnly) {
+            events.printLatestRequestLogs(noApi ? List.of() : apps);
+        }
+        printSummary(result);
+        outcome.crashes().forEach(crash -> System.out.println(
+                "[engine:error] app '" + crash.app() + "' exited with code " + crash.exitCode() + " during the run"));
+        return outcome.passed() ? 0 : 1;
     }
 
     FrameworkConfig loadConfig() {
@@ -158,18 +170,6 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         }
         if (noColor) {
             config.logging.colors = false;
-        }
-    }
-
-    private static void onApiLog(
-            LogEvent event,
-            LogFilterRule filterRule,
-            RequestLogCorrelator correlator,
-            ApiLogFormatter apiLogFormatter,
-            boolean failedOnly) {
-        correlator.accept(event);
-        if (!failedOnly && filterRule.includes(event)) {
-            System.out.println(apiLogFormatter.apiLine(event));
         }
     }
 

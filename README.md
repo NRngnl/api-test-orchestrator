@@ -94,59 +94,61 @@ It reads files and walks directories recursively, resolves relative paths
 against the JVM working directory as Karate does, and skips `classpath:` paths. Comments, step text
 and doc strings are not reported.
 
+## Running Several Apps
+
+`apps` starts one process per entry, so a scenario can call app A, then app B,
+then check database rows. The legacy `api` key still works and behaves as one
+app named `api`. Setting both `api` and `apps.api` is an error.
+
+```yaml
+apps:
+  orders:
+    command: [/opt/orders/server]
+    envFile: /opt/orders/.env
+    environment: { PORT: "8081" }
+    dbEnv: { ORDERS_DB_NAME: orders }
+    baseUrl: http://localhost:8081
+    healthPath: /health
+  billing:
+    command: [/opt/billing/server]
+    environment: { PORT: "8082" }
+    baseUrl: http://localhost:8082
+    dependsOn: [orders]
+```
+
+```gherkin
+* url ato.apps().url('orders')
+```
+
+- `command` and `baseUrl` are required. `workingDir`, `healthPath` (default `/`),
+  `healthTimeout` (seconds, 30), `healthIntervalMillis` (250) and `stopGraceSeconds`
+  (5) are optional. Names in `dependsOn` must exist, and cycles are rejected.
+- Environment, lowest to highest precedence: the inherited environment, `envFile`,
+  `environment`, `dbEnv`. Nothing overrides `dbEnv`. This is the reverse of
+  `execCmd`, where the parent environment wins. `dbEnv` maps an environment key to
+  a database name and is written as given for now.
+- An app starts when every app in its `dependsOn` is healthy, and apps with no
+  pending dependency start in parallel. Stop runs in reverse order, in parallel
+  within a level. ato sends SIGTERM to the whole process tree, then SIGKILL to what
+  is left after `stopGraceSeconds`. ato records an app's child processes at each
+  health check. A child started after the last check, or by an app whose main process
+  exits within milliseconds of starting, keeps running when that process exits first.
+- Healthy means `GET baseUrl + healthPath` answers with a status below 500, so a
+  404 is healthy and a 503 is not. A refused connection is retried until
+  `healthTimeout`. The legacy `api` key keeps its TCP check on `healthUrl`.
+- An app that exits before it is healthy fails the run with its name, exit code
+  and last output lines, before Karate starts. An app that exits during the run
+  prints one `[engine:error]` line and makes the exit code non-zero. The run is
+  not interrupted.
+- Output lines carry the prefix `[<name>] `. `--no-api` starts none of the apps.
+
 ## Restarting a Mock on the Same Port
 
-Mocks send `Connection: close` on every response a mock scenario produces,
-added to the feature's own `configure responseHeaders` and scenario
-`responseHeaders`. A `Connection` header set by the feature is kept. These
-responses do not carry it: the 404 for a request that matches no scenario,
-responses passed through with `karate.proceed()`, CORS preflight responses, and
-500 responses for a failed mock scenario. Otherwise a client holds
-no pooled connection to a stopped mock, so a scenario can stop a fixed-port mock,
-start it again on the same port and call it with the same HTTP client.
-
-With this default, a request from Karate's own HTTP client to a mock logs one
-`ERROR ... HttpServerHandler - http server pipeline error: java.net.SocketException: Connection reset`
-line after the response. The response is not affected. `karate.mockKeepAlive: true`
-avoids the line.
-
-In `fast` mode a stopped mock does not release its outbound HTTP clients, for
-example those used by `karate.proceed()`. `wait` mode releases them.
-
-`karate.mockKeepAlive: true` restores keep-alive. A same-scenario restart on one
-port can then fail on the second call with `NoHttpResponseException`, because
-the client reuses its pooled connection to the stopped listener. Karate's client
-checks an idle pooled connection only after 2 seconds, and a mock stops faster
-than that.
-
-`karate.mockStopMode` controls what `stop` and `stopAll` wait for:
-
-- `fast` (default) returns once the port refuses connections and can be bound
-  again, for fixed and dynamic ports, for at most 70 seconds.
-- `wait` returns once Karate has shut the server down (`stopAndWait`).
-
-If the port is still held after the wait, `stop` throws and the mock is dropped
-from the registry.
-
-On Linux, ato binds a placeholder socket to each fixed mock port when a mock
-first uses it and keeps it until the process exits. Without it, an outbound
-connection from the same host, or one of ato's own connect probes, can take the
-port as its local port while no mock listens. The kernel then keeps the port
-for about 60 seconds, so the next start waits and can fail with
-`still in use after 70000ms`. The placeholder never listens, so connections to
-the port are refused and the mock binds next to it. While ato runs, other
-processes cannot listen on that port without `SO_REUSEADDR`. Dynamic ports are
-not reserved. If another socket holds the port when a mock starts, ato logs a
-warning and reserves the port again when the mock stops.
-
-The placeholder exists only after the first start on a port. In CI, also keep
-fixed mock ports out of the kernel's ephemeral range
-(`net.ipv4.ip_local_port_range`), or reserve them, for example with
-`docker run --sysctl net.ipv4.ip_local_reserved_ports=<ports>`.
-
-Features read both settings through `ApiTestOrchestrator.fromEnvironment()`, so
-they come from the config file described in
-[Where Feature Config Comes From](#where-feature-config-comes-from).
+Mocks send `Connection: close` by default, so a scenario can stop a fixed-port
+mock, start it again on the same port and call it with the same HTTP client.
+`karate.mockStopMode` (`fast` or `wait`) and `karate.mockKeepAlive` change this.
+[docs/mock-servers.md](docs/mock-servers.md) has the details: response headers,
+stop modes, and the port placeholder ato keeps on Linux.
 
 ## Project-Specific Rules
 

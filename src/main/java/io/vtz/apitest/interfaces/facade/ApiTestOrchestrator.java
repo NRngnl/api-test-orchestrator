@@ -32,6 +32,7 @@ public class ApiTestOrchestrator implements AutoCloseable {
     private final IdentifierFactory identifierFactory;
     private final ChecksumService checksumService;
     private final ProcessFacade processFacade;
+    private final AppsFacade appsFacade;
     private final FeatureBridge featureBridge;
 
     public ApiTestOrchestrator(FrameworkConfig config) {
@@ -45,6 +46,7 @@ public class ApiTestOrchestrator implements AutoCloseable {
                 new ProcessCommandRunner(),
                 new DotenvParser(),
                 new ApiLogFormatter(config.logging));
+        this.appsFacade = new AppsFacade(config::toAppSpecs);
         this.featureBridge = new FeatureBridge(
                 databaseFacades,
                 config.defaultDatabaseName(),
@@ -125,6 +127,10 @@ public class ApiTestOrchestrator implements AutoCloseable {
 
     public ProcessFacade process() {
         return processFacade;
+    }
+
+    public AppsFacade apps() {
+        return appsFacade;
     }
 
     public FeatureBridge helpers() {

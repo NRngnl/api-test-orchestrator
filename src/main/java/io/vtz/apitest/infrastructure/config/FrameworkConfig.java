@@ -1,5 +1,6 @@
 package io.vtz.apitest.infrastructure.config;
 
+import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.db.DatabaseTarget;
 import io.vtz.apitest.domain.db.FixturePolicy;
 import io.vtz.apitest.domain.log.LogFilterRule;
@@ -21,6 +22,7 @@ import java.util.regex.Pattern;
 
 public class FrameworkConfig {
     public Api api = new Api();
+    public Map<String, App> apps = new LinkedHashMap<>();
     public Karate karate = new Karate();
     public Database database = new Database();
     public Logging logging = new Logging();
@@ -36,6 +38,10 @@ public class FrameworkConfig {
                 Duration.ofSeconds(api.healthTimeoutSeconds),
                 Duration.ofMillis(api.healthIntervalMillis),
                 api.environment);
+    }
+
+    public List<AppSpec> toAppSpecs() {
+        return AppSpecFactory.create(this);
     }
 
     public TestRunRequest toTestRunRequest(List<String> overridePaths) {
@@ -172,7 +178,22 @@ public class FrameworkConfig {
         public String healthUrl = "http://localhost:1323/";
         public long healthTimeoutSeconds = 30;
         public long healthIntervalMillis = 1000;
+        public long stopGraceSeconds = 5;
         public Map<String, String> environment = new LinkedHashMap<>();
+    }
+
+    public static class App {
+        public List<String> command = new ArrayList<>();
+        public String workingDir;
+        public String envFile;
+        public Map<String, String> environment = new LinkedHashMap<>();
+        public Map<String, String> dbEnv = new LinkedHashMap<>();
+        public String baseUrl;
+        public String healthPath = "/";
+        public long healthTimeout = 30;
+        public long healthIntervalMillis = 250;
+        public long stopGraceSeconds = 5;
+        public List<String> dependsOn = new ArrayList<>();
     }
 
     public static class Karate {

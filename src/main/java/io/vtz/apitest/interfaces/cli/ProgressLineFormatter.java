@@ -12,6 +12,10 @@ final class ProgressLineFormatter {
         return "✅ API is ready: " + healthUrl;
     }
 
+    static String appReady(String name, String healthUrl) {
+        return "api".equals(name) ? apiReady(healthUrl) : "✅ " + name + " is ready: " + healthUrl;
+    }
+
     static String featureLine(FeatureRunResult result) {
         String status = result.passed() ? "✅" : "❌";
         return String.format(
