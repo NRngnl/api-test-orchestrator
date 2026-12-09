@@ -144,6 +144,9 @@ apps:
 - Output lines carry the prefix `[<name>] `. `--no-api` starts none of the apps.
 - On SIGTERM or SIGINT (CI cancel, `docker stop`), ato stops every started app's process tree and every mock once, within 20 seconds, then the JVM exits. Apps stop in parallel with a grace of at most 2 seconds, whatever `stopGraceSeconds` says, and are then killed.
 
+A runnable two-app suite with a mock, database fixtures and a two-worker run is in
+[examples/orders-billing](examples/orders-billing/README.md).
+
 ## Parallel Workers and Databases
 
 Parallel workers cannot share one database, because fixtures truncate tables and use

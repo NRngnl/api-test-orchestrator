@@ -1,0 +1,59 @@
+apps:
+  billing:
+    command: [java, -cp, /app/lib/*, /example/apps/Billing.java]
+    baseUrl: http://localhost:8082
+    healthPath: /health
+    healthTimeout: 90
+    environment:
+      PORT: "8082"
+      PAYMENT_URL: http://localhost:9090
+      BILLING_DB_HOST: mysql:3306
+      BILLING_DB_USER: root
+      BILLING_DB_PASSWORD: root
+    dbEnv:
+      BILLING_DB_NAME: billing
+  orders:
+    command: [java, -cp, /app/lib/*, /example/apps/Orders.java]
+    baseUrl: http://localhost:8081
+    healthPath: /health
+    healthTimeout: 90
+    dependsOn: [billing]
+    environment:
+      PORT: "8081"
+      BILLING_URL: http://localhost:8082
+      ORDERS_DB_HOST: mysql:3306
+      ORDERS_DB_USER: root
+      ORDERS_DB_PASSWORD: root
+    dbEnv:
+      ORDERS_DB_NAME: orders
+
+mysql:
+  jdbcUrl: jdbc:mysql://mysql:3306/
+  username: root
+  password: root
+
+databases:
+  orders:
+    initSql: [/example/db/orders/schema.sql]
+  billing:
+    initSql: [/example/db/billing/schema.sql]
+
+database:
+  defaultName: orders
+  targets:
+    orders:
+      jdbcUrl: jdbc:mysql://mysql:3306/orders
+      username: root
+      password: root
+    billing:
+      jdbcUrl: jdbc:mysql://mysql:3306/billing
+      username: root
+      password: root
+
+karate:
+  workingDir: /example
+  configDir: /example
+  outputDir: /tmp/report
+  threads: 1
+  outputHtml: false
+  defaultPaths: [/example/features]
