@@ -68,6 +68,43 @@ function fn() {
 }
 ```
 
+## Restarting a Mock on the Same Port
+
+Mocks send `Connection: close` on every response a mock scenario produces,
+added to the feature's own `configure responseHeaders` and scenario
+`responseHeaders`. A `Connection` header set by the feature is kept. These
+responses do not carry it: the 404 for a request that matches no scenario,
+responses passed through with `karate.proceed()`, CORS preflight responses, and
+500 responses for a failed mock scenario. Otherwise a client holds
+no pooled connection to a stopped mock, so a scenario can stop a fixed-port mock,
+start it again on the same port and call it with the same HTTP client.
+
+With this default, a request from Karate's own HTTP client to a mock logs one
+`ERROR ... HttpServerHandler - http server pipeline error: java.net.SocketException: Connection reset`
+line after the response. The response is not affected. `karate.mockKeepAlive: true`
+avoids the line.
+
+In `fast` mode a stopped mock does not release its outbound HTTP clients, for
+example those used by `karate.proceed()`. `wait` mode releases them.
+
+`karate.mockKeepAlive: true` restores keep-alive. A same-scenario restart on one
+port can then fail on the second call with `NoHttpResponseException`, because
+the client reuses its pooled connection to the stopped listener. Karate's client
+checks an idle pooled connection only after 2 seconds, and a mock stops faster
+than that.
+
+`karate.mockStopMode` controls what `stop` and `stopAll` wait for:
+
+- `fast` (default) returns once the port refuses connections and can be bound
+  again, for fixed and dynamic ports, for at most 70 seconds.
+- `wait` returns once Karate has shut the server down (`stopAndWait`).
+
+If the port is still held after the wait, `stop` throws and the mock is dropped
+from the registry.
+
+Features read both settings through `ApiTestOrchestrator.fromEnvironment()`, so
+they must be in the config file that `ATO_CONFIG` (or `-Dato.config`) names.
+
 ## Project-Specific Rules
 
 Keep private backend rules in the consuming project, not in this public core.

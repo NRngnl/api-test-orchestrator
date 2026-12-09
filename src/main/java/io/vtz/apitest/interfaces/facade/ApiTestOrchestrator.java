@@ -36,7 +36,7 @@ public class ApiTestOrchestrator implements AutoCloseable {
         this.config = config;
         this.identifierFactory = new IdentifierFactory();
         this.databaseFacades = createDatabaseFacades(config, identifierFactory);
-        this.mockServerFacade = new MockServerFacade(PROCESS_MOCK_SERVERS);
+        this.mockServerFacade = new MockServerFacade(PROCESS_MOCK_SERVERS, config.toMockStopMode(), config.toMockKeepAlive());
         this.dateFactory = new DateFactory();
         this.checksumService = new ChecksumService();
         this.processFacade = new ProcessFacade(

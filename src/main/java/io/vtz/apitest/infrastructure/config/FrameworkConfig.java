@@ -4,6 +4,7 @@ import io.vtz.apitest.domain.db.DatabaseTarget;
 import io.vtz.apitest.domain.db.FixturePolicy;
 import io.vtz.apitest.domain.log.LogFilterRule;
 import io.vtz.apitest.domain.log.LogLevel;
+import io.vtz.apitest.domain.mock.StopMode;
 import io.vtz.apitest.domain.process.ApiProcessSpec;
 import io.vtz.apitest.domain.test.TestRunRequest;
 
@@ -92,6 +93,14 @@ public class FrameworkConfig {
                 generatedColumns);
     }
 
+    public StopMode toMockStopMode() {
+        return StopMode.parse(karate.mockStopMode);
+    }
+
+    public boolean toMockKeepAlive() {
+        return karate.mockKeepAlive;
+    }
+
     public String defaultDatabaseName() {
         return database.defaultName == null || database.defaultName.isBlank() ? "default" : database.defaultName;
     }
@@ -171,6 +180,8 @@ public class FrameworkConfig {
         public String configDir;
         public String outputDir = "target/karate-reports";
         public int threads = 1;
+        public String mockStopMode = "fast";
+        public boolean mockKeepAlive;
         public boolean outputHtml = true;
         public boolean outputJsonLines = true;
         public boolean outputCucumberJson;

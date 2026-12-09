@@ -1,0 +1,161 @@
+package io.vtz.apitest.infrastructure.karate;
+
+import io.vtz.apitest.domain.mock.MockServerSpec;
+import io.vtz.apitest.domain.mock.RunningMockServer;
+import io.vtz.apitest.domain.mock.StopMode;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class KarateMockServerRegistryConnectionTest {
+    private static final String SIMPLE = feature("simple-mock.feature");
+    private static final String OWN_HEADERS = feature("own-headers-mock.feature");
+    private static final String OWN_CONNECTION = feature("own-connection-mock.feature");
+
+    @Test
+    void mockClosesTheConnectionAfterEachResponseByDefault() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(SIMPLE, availablePort(), false));
+
+            assertEquals(List.of("close"), connectionHeaders(running.port()));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void featureResponseHeadersSurviveNextToConnectionClose() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(OWN_HEADERS, availablePort(), false));
+
+            HttpResponse<String> response = get(running.port(), "/health");
+
+            assertEquals("kept", response.headers().firstValue("X-Own").orElseThrow());
+            assertEquals(List.of("close"), response.headers().allValues("Connection"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void scenarioResponseHeadersSurviveNextToConnectionClose() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(OWN_HEADERS, availablePort(), false));
+
+            HttpResponse<String> response = get(running.port(), "/scoped");
+
+            assertEquals("kept", response.headers().firstValue("X-Scoped").orElseThrow());
+            assertEquals(List.of("close"), response.headers().allValues("Connection"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void featureOwnConnectionHeaderWinsOverTheDefaultRegardlessOfCase() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(OWN_CONNECTION, availablePort(), false));
+
+            assertEquals(List.of("keep-alive"), connectionHeaders(running.port()));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void keepAliveConfigurationAddsNoConnectionCloseHeader() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(SIMPLE, availablePort(), true));
+
+            assertFalse(connectionHeaders(running.port()).contains("close"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void restartOnTheSameFixedPortServesTheSecondCallFromOnePooledClient() throws Exception {
+        int port = availablePort();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try (CloseableHttpClient client = HttpClients.custom().disableAutomaticRetries().build()) {
+            RunningMockServer first = registry.start(spec(SIMPLE, port, false));
+            assertEquals(200, status(client, port));
+            registry.stop(first.id());
+            registry.start(spec(SIMPLE, port, false));
+
+            assertEquals(200, status(client, port));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void restartOnTheSameFixedPortFailsTheSecondCallFromOnePooledClientWhenMockKeepsConnectionsAlive() throws Exception {
+        int port = availablePort();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try (CloseableHttpClient client = HttpClients.custom().disableAutomaticRetries().build()) {
+            RunningMockServer first = registry.start(spec(SIMPLE, port, true));
+            assertEquals(200, status(client, port));
+            registry.stop(first.id());
+            registry.start(spec(SIMPLE, port, true));
+
+            assertThrows(IOException.class, () -> status(client, port));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    private static List<String> connectionHeaders(int port) throws IOException, InterruptedException {
+        return get(port, "/health").headers().allValues("Connection");
+    }
+
+    private static HttpResponse<String> get(int port, String path) throws IOException, InterruptedException {
+        try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+            return client.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    private static int status(CloseableHttpClient client, int port) throws IOException {
+        return client.execute(new HttpGet("http://127.0.0.1:" + port + "/health"), response -> {
+            EntityUtils.consume(response.getEntity());
+            return response.getCode();
+        });
+    }
+
+    private static MockServerSpec spec(String feature, int port, boolean keepAlive) {
+        return new MockServerSpec(feature, port, false, null, null, null, true, true, Map.of(), StopMode.FAST, keepAlive);
+    }
+
+    private static String feature(String name) {
+        return Path.of("src/test/resources/mock/" + name).toAbsolutePath().toString();
+    }
+
+    private static int availablePort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        }
+    }
+}

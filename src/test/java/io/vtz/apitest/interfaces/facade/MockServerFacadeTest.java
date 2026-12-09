@@ -3,6 +3,7 @@ package io.vtz.apitest.interfaces.facade;
 import io.vtz.apitest.application.port.MockServerPort;
 import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
+import io.vtz.apitest.domain.mock.StopMode;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -10,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MockServerFacadeTest {
@@ -39,8 +41,6 @@ class MockServerFacadeTest {
 
         facade.start(Map.of("mock", "classpath:new.feature", "port", 39992, "ssl", true));
 
-        // The registry owns fixed-port replacement (under its per-port lock); the facade must NOT do a
-        // second, uncoordinated eviction — it only delegates the start.
         assertEquals(List.of("start:39992"), port.events);
         assertEquals("classpath:new.feature", port.lastSpec.feature());
     }
@@ -74,6 +74,31 @@ class MockServerFacadeTest {
 
         assertEquals("/custom/mock.crt", port.lastSpec.certPath());
         assertEquals("/custom/mock.key", port.lastSpec.keyPath());
+    }
+
+    @Test
+    void startsCarryConfiguredStopModeAndKeepAliveIntoEverySpec() {
+        RecordingMockServerPort port = new RecordingMockServerPort();
+        MockServerFacade facade = new MockServerFacade(port, StopMode.WAIT, true);
+
+        facade.start(Map.of("mock", "classpath:new.feature", "port", 39992));
+        assertEquals(StopMode.WAIT, port.lastSpec.stopMode());
+        assertTrue(port.lastSpec.keepAlive());
+
+        facade.start("classpath:dynamic.feature");
+        assertEquals(StopMode.WAIT, port.lastSpec.stopMode());
+        assertTrue(port.lastSpec.keepAlive());
+    }
+
+    @Test
+    void startsDefaultToFastStopModeAndConnectionClose() {
+        RecordingMockServerPort port = new RecordingMockServerPort();
+        MockServerFacade facade = new MockServerFacade(port);
+
+        facade.start(Map.of("mock", "classpath:new.feature", "port", 39992));
+
+        assertEquals(StopMode.FAST, port.lastSpec.stopMode());
+        assertFalse(port.lastSpec.keepAlive());
     }
 
     private static class RecordingMockServerPort implements MockServerPort {
