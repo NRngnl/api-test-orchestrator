@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-10
+
+### Fixed
+
+- In worker mode, apps that read the worker databases through a real replica
+  could start before the replica had them. With the new `mysql.replicaJdbcUrl`,
+  ato waits up to 60 s for the replica to apply the primary's binary log
+  position before any app starts, and fails the run with a clear error when the
+  replica is unreachable, not replicating, too slow, or binary logging is off.
+  Reading the position needs `REPLICATION CLIENT` on the primary.
+
 ## [0.2.1] - 2026-12-10
 
 ### Added
@@ -56,6 +67,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - JDBC pools are shared per target for the life of the process.
 
+[0.2.2]: https://github.com/NRngnl/api-test-orchestrator/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/NRngnl/api-test-orchestrator/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NRngnl/api-test-orchestrator/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/NRngnl/api-test-orchestrator/releases/tag/v0.1.6
