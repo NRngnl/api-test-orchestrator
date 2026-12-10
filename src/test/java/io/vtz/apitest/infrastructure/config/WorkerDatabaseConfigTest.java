@@ -65,6 +65,20 @@ class WorkerDatabaseConfigTest {
     }
 
     @Test
+    void replicaConnectionUsesTheMysqlCredentialsAndIsAbsentWhenNotSet() throws IOException {
+        assertNull(load(ORDERS_AND_BILLING).toMysqlReplicaTarget());
+        assertNull(load("karate:\n  threads: 2\n").toMysqlReplicaTarget());
+        assertNull(load("mysql:\n  jdbcUrl: jdbc:mysql://db.example:3306/\n  replicaJdbcUrl: \"  \"\n").toMysqlReplicaTarget());
+
+        FrameworkConfig config = load(ORDERS_AND_BILLING.replace("password: ${DB_PASSWORD}",
+                "password: ${DB_PASSWORD}\n  replicaJdbcUrl: jdbc:mysql://${DB_HOST}-replica:3306/"));
+
+        assertEquals(new DatabaseTarget("jdbc:mysql://db.example-replica:3306/", "setup", "secret"),
+                config.toMysqlReplicaTarget());
+        assertEquals(new DatabaseTarget("jdbc:mysql://db.example:3306/", "setup", "secret"), config.toMysqlTarget());
+    }
+
+    @Test
     void replicaToPrimaryCanBeTurnedOff() throws IOException {
         assertEquals(false, load("mysql:\n  replicaToPrimary: false\n").toReplicaToPrimary());
         assertEquals(true, load("mysql:\n  replicaToPrimary: true\n").toReplicaToPrimary());

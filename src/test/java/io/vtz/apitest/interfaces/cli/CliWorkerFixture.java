@@ -46,6 +46,7 @@ abstract class CliWorkerFixture {
 
     final List<String> calls = new CopyOnWriteArrayList<>();
     final List<DatabaseTarget> targets = new CopyOnWriteArrayList<>();
+    final List<DatabaseTarget> replicas = new CopyOnWriteArrayList<>();
     volatile boolean closed;
     private String savedConfigProperty;
     private String savedWorkerProperty;
@@ -81,8 +82,9 @@ abstract class CliWorkerFixture {
         cli.noColor = true;
         cli.worker = worker;
         cli.processes = ApiProcessSupervisor::new;
-        cli.workerDatabasePorts = target -> {
+        cli.workerDatabasePorts = (target, replica) -> {
             targets.add(target);
+            replicas.add(replica);
             return new RecordingPort();
         };
         return cli;
@@ -142,6 +144,10 @@ abstract class CliWorkerFixture {
         @Override
         public void provision(LogicalDatabase database, DatabaseNames names) {
             calls.add("provision " + database.name() + " " + names.template(database.name()) + " " + names.physical(database.name()));
+        }
+
+        @Override
+        public void awaitReplica() {
         }
 
         @Override

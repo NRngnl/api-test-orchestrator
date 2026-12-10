@@ -61,6 +61,10 @@ public class FrameworkConfig {
         return WorkerDatabaseFactory.mysqlTarget(this);
     }
 
+    public DatabaseTarget toMysqlReplicaTarget() {
+        return WorkerDatabaseFactory.mysqlReplicaTarget(this);
+    }
+
     public boolean toReplicaToPrimary() {
         return WorkerDatabaseFactory.replicaToPrimary(this);
     }

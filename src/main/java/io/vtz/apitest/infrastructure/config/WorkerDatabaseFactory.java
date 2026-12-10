@@ -49,6 +49,14 @@ final class WorkerDatabaseFactory {
         return new DatabaseTarget(mysql.jdbcUrl, mysql.username, mysql.password);
     }
 
+    static DatabaseTarget mysqlReplicaTarget(FrameworkConfig config) {
+        WorkerDatabaseSettings.Mysql mysql = config.mysql;
+        if (mysql == null || mysql.replicaJdbcUrl == null || mysql.replicaJdbcUrl.isBlank()) {
+            return null;
+        }
+        return new DatabaseTarget(mysql.replicaJdbcUrl, mysql.username, mysql.password);
+    }
+
     static boolean replicaToPrimary(FrameworkConfig config) {
         return config.mysql == null || config.mysql.replicaToPrimary;
     }

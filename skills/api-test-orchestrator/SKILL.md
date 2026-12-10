@@ -74,7 +74,7 @@ examples/orders-billing/run.sh workers   # --worker 1 and --worker 2 in parallel
 | Suite uses ato facades for SQL, apps read database names from environment keys | `--worker <n>` on one MySQL. ato clones every database under `databases` as `<name>_w<n>` |
 | Features open their own JDBC connections to fixed database names | MySQL per worker |
 | Suite depends on server-wide state: `SET GLOBAL`, named locks, `performance_schema`, `MASTER_POS_WAIT` | MySQL per worker |
-| Suite needs a real replica | MySQL per worker (`docker/per-worker-mysql/compose.yml`) |
+| Suite needs a real replica | `--worker` on one primary and replica with `mysql.replicaJdbcUrl`, or MySQL per worker (`docker/per-worker-mysql/compose.yml`) when the suite cannot share one server |
 | One worker, or workers that never touch the same rows | no `--worker` |
 
 With per-worker MySQL, run each suite container on that worker's Compose network (`--network ato-w3_default`) and without `--worker`, and leave out `databases`. ato then leaves every name alone.
@@ -129,6 +129,7 @@ database:
 - `initSql` files must not contain `USE`, `CREATE DATABASE`, `DROP DATABASE` or `DELIMITER`. A table named like a logical database is refused. Logical names must not end in `_w<digits>` or `_tpl`, and `ato_meta` is reserved.
 - The worker name reaches: `dbEnv` values, `database.targets` whose JDBC URL names exactly a logical database, `execCmd` children (renamed `dbEnv` keys of all apps), and SQL run through `ato.db(...)` or the helpers (`orders.items` becomes `orders_w3.items`). `insertSafe` and `truncateTable` take plain table names. For SQL built by hand use `ato.dbName('orders')`, which returns `orders_w3`.
 - Map every environment key that holds a database name in `dbEnv`. With `--worker`, ato warns `app '<name>' has no dbEnv` for any app without it, because that app keeps using the shared logical databases.
+- If apps read the worker databases through a real replica, add `replicaJdbcUrl` (same user and password) under `mysql`. After creating them, ato waits up to 60 seconds for the replica to apply the primary's binary log position and fails the run, naming the replica URL, if it cannot be reached, is not replicating, or is too slow.
 - A worker number is used by one process at a time. `--drop-worker-databases` drops only that worker's databases and exits without running tests. Outside the CLI, set `-Dato.worker=<n>`.
 
 ## Facade API for features

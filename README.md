@@ -189,6 +189,18 @@ java -jar api-test-orchestrator.jar --config ato.yml --worker 3 --drop-worker-da
 - `mysql` is the connection used to create and drop databases. Its user needs
   privileges to create, read and drop `<name>_tpl`, `<name>_w<n>` and `ato_meta`, and
   to take MySQL locks.
+- `mysql.replicaJdbcUrl` is optional. It is a JDBC URL to the replica of the `mysql`
+  server, and ato uses the `mysql` username and password on it. Set it when apps read
+  `<name>_w<n>` through a real replica, which means `replicaToPrimary: false` or a
+  replica DSN of your own. After creating the worker databases and before any app
+  starts, ato reads the primary's binary log position (`SHOW BINARY LOG STATUS`, or
+  `SHOW MASTER STATUS` on MySQL before 8.2) and waits up to 60 seconds for the replica
+  to apply it (`SOURCE_POS_WAIT`, or `MASTER_POS_WAIT` on MySQL before 8.0.26). The
+  run fails with an `[engine:error]` that names the replica URL, without credentials,
+  when the replica cannot be reached, replication is not running, or the wait times
+  out. The primary needs binary logging, and the `mysql` user needs `REPLICATION CLIENT`
+  on it. Without the key nothing is waited for, and `--drop-worker-databases` never
+  waits.
 - `initSql` lists files or directories, loaded in the listed order. A directory loads
   its `*.sql` files in file name order, without subdirectories. Each file is sent as
   one multi-statement request into an empty database, so it must fit in
@@ -244,9 +256,14 @@ java -jar api-test-orchestrator.jar --config ato.yml --worker 3 --drop-worker-da
 - Without this CLI, set `-Dato.worker=<n>` so that facades use the same names.
 - Tests against a real MySQL run when `ATO_TEST_MYSQL_URL` is set, with
   `ATO_TEST_MYSQL_USER` and `ATO_TEST_MYSQL_PASSWORD`. CI sets them from a MySQL
-  service container.
+  service container. The replica wait tests also need `ATO_TEST_MYSQL_REPLICA_URL`,
+  the replica of that server, and skip without it.
 
 ### One MySQL per Worker
+
+Use this when a suite cannot share one server, for example because it hard-codes
+database names or changes server-wide settings. Otherwise `--worker` with
+`mysql.replicaJdbcUrl` serves every worker from one primary and replica.
 
 `docker/per-worker-mysql/compose.yml` starts a primary and a real replica per worker.
 Each worker is a Compose project with its own network, on which the services answer
