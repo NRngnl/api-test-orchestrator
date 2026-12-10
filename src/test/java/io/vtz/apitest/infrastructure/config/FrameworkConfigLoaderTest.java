@@ -1,5 +1,6 @@
 package io.vtz.apitest.infrastructure.config;
 
+import io.vtz.apitest.domain.mock.StopMode;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -7,6 +8,7 @@ import java.nio.file.Path;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FrameworkConfigLoaderTest {
@@ -74,5 +76,29 @@ class FrameworkConfigLoaderTest {
         assertEquals("bright-green", config.logging.jsonLogHighlightColors.get("rowsAffected"));
         assertEquals("green", config.logging.jsonLogHighlightColors.get("statusOk"));
         assertEquals("bright-red", config.logging.jsonLogHighlightColors.get("statusError"));
+    }
+
+    @Test
+    void mockStopModeDefaultsToFastAndLoadsWaitFromKarateSection() throws Exception {
+        Path configPath = Files.createTempFile("api-test-orchestrator", ".yml");
+        Files.writeString(configPath, """
+                karate:
+                  mockStopMode: wait
+                """);
+
+        assertEquals(StopMode.FAST, new FrameworkConfig().toMockStopMode());
+        assertEquals(StopMode.WAIT, new FrameworkConfigLoader(Map.of()).load(configPath).toMockStopMode());
+    }
+
+    @Test
+    void mockKeepAliveDefaultsToFalseAndLoadsTrueFromKarateSection() throws Exception {
+        Path configPath = Files.createTempFile("api-test-orchestrator", ".yml");
+        Files.writeString(configPath, """
+                karate:
+                  mockKeepAlive: true
+                """);
+
+        assertFalse(new FrameworkConfig().toMockKeepAlive());
+        assertTrue(new FrameworkConfigLoader(Map.of()).load(configPath).toMockKeepAlive());
     }
 }

@@ -1,34 +1,28 @@
 package io.vtz.apitest.application.usecase;
 
-import io.vtz.apitest.application.port.ApiProcessPort;
 import io.vtz.apitest.application.port.KarateRunnerPort;
-import io.vtz.apitest.domain.process.ApiProcessSpec;
+import io.vtz.apitest.application.service.AppLauncher;
+import io.vtz.apitest.application.service.RunningApps;
+import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.test.TestRunRequest;
-import io.vtz.apitest.domain.test.TestRunResult;
+
+import java.util.List;
 
 public class RunKarateSuite {
     private final KarateRunnerPort karateRunner;
-    private final ApiProcessPort apiProcess;
+    private final AppLauncher launcher;
 
-    public RunKarateSuite(KarateRunnerPort karateRunner, ApiProcessPort apiProcess) {
+    public RunKarateSuite(KarateRunnerPort karateRunner, AppLauncher launcher) {
         this.karateRunner = karateRunner;
-        this.apiProcess = apiProcess;
+        this.launcher = launcher;
     }
 
-    public TestRunResult run(TestRunRequest request, ApiProcessSpec apiSpec) {
-        if (apiSpec == null) {
-            return karateRunner.run(request);
+    public SuiteOutcome run(TestRunRequest request, List<AppSpec> apps) {
+        if (apps.isEmpty()) {
+            return new SuiteOutcome(karateRunner.run(request), List.of());
         }
-        apiProcess.start(apiSpec, event -> {
-        }, line -> {
-        });
-        try {
-            if (!apiProcess.awaitReady(apiSpec)) {
-                throw new IllegalStateException("API process did not become ready: " + apiSpec.healthUrl());
-            }
-            return karateRunner.run(request);
-        } finally {
-            apiProcess.stop();
+        try (RunningApps running = launcher.start(apps)) {
+            return new SuiteOutcome(karateRunner.run(request), running.crashes());
         }
     }
 }

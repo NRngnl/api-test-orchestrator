@@ -10,6 +10,8 @@ karate:
   configDir: /app
   outputDir: /tmp/report
   threads: 1
+  mockStopMode: fast
+  mockKeepAlive: false
   outputHtml: false
   outputJsonLines: true
   outputCucumberJson: true

@@ -1,24 +1,46 @@
 package io.vtz.apitest.interfaces.cli;
 
-import io.vtz.apitest.domain.log.LogEvent;
-import io.vtz.apitest.domain.log.LogFilterRule;
-import io.vtz.apitest.domain.process.ApiProcessSpec;
+import io.vtz.apitest.application.port.ApiProcessPort;
+import io.vtz.apitest.application.port.KarateRunnerPort;
+import io.vtz.apitest.application.port.ShutdownPort;
+import io.vtz.apitest.application.port.WorkerDatabasePort;
+import io.vtz.apitest.application.service.AppEnvironment;
+import io.vtz.apitest.application.service.AppLauncher;
+import io.vtz.apitest.application.service.AppStartException;
+import io.vtz.apitest.application.service.DotenvParser;
+import io.vtz.apitest.application.service.ParallelFalseTagScanner;
+import io.vtz.apitest.application.service.WorkerDatabases;
+import io.vtz.apitest.application.usecase.RunKarateSuite;
+import io.vtz.apitest.application.usecase.SuiteOutcome;
+import io.vtz.apitest.domain.app.AppSpec;
+import io.vtz.apitest.domain.db.DatabaseNames;
+import io.vtz.apitest.domain.db.DatabaseTarget;
+import io.vtz.apitest.domain.shard.ShardSpec;
 import io.vtz.apitest.domain.test.TestRunRequest;
 import io.vtz.apitest.domain.test.TestRunResult;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.infrastructure.config.FrameworkConfigLoader;
+import io.vtz.apitest.infrastructure.db.MysqlWorkerDatabases;
+import io.vtz.apitest.infrastructure.karate.FeatureFileLocator;
 import io.vtz.apitest.infrastructure.karate.KarateCoreRunner;
-import io.vtz.apitest.infrastructure.log.RequestLogCorrelator;
 import io.vtz.apitest.infrastructure.process.ApiProcessSupervisor;
+import io.vtz.apitest.infrastructure.process.HealthProbe;
+import io.vtz.apitest.infrastructure.process.JvmShutdown;
+import io.vtz.apitest.interfaces.facade.ApiTestOrchestrator;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 @Command(
         name = "api-test-orchestrator",
@@ -26,6 +48,9 @@ import java.util.concurrent.Callable;
         version = "0.1.0",
         description = "Run API scenario tests with API monitoring, mock support, DB fixtures, and log filtering.")
 public class ApiTestOrchestratorCli implements Callable<Integer> {
+    static final String NETTY_EVENT_LOOP_THREADS_PROPERTY = "io.netty.eventLoopThreads";
+    static final String DEFAULT_NETTY_EVENT_LOOP_THREADS = "2";
+
     @Option(names = {"-c", "--config"}, description = "YAML, JSON, or TOML config file")
     Path configPath;
 
@@ -44,54 +69,192 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     @Option(names = "--no-color", description = "Disable ANSI colors in API JSON log output")
     boolean noColor;
 
-    @Option(names = "--no-api", description = "Do not start the configured API process")
+    @Option(names = "--no-api", description = "Do not start the configured API process or apps")
     boolean noApi;
+
+    @Option(names = "--worker", description = "Worker number n: databases listed under 'databases' become <name>_w<n>, created from a template")
+    Integer worker;
+
+    @Option(names = "--drop-worker-databases", description = "Drop the databases of --worker and exit without running")
+    boolean dropWorkerDatabases;
+
+    @Option(names = "--threads", description = "Parallel feature threads, overrides karate.threads")
+    Integer threads;
+
+    @Option(names = "--shard", converter = ShardSpecConverter.class, description = "Run shard k of n (1-based) of the feature files, balanced by --timings")
+    ShardSpec shard;
+
+    @Option(names = "--timings", description = "JSON file of feature durations in seconds, used to balance --shard")
+    Path timingsPath;
+
+    @Option(names = "--write-timings", description = "After the run, merge the feature durations into this JSON file")
+    Path writeTimingsPath;
 
     @Parameters(arity = "0..*", description = "Scenario feature paths")
     List<String> paths = new ArrayList<>();
 
+    KarateRunnerPort karateRunner = new KarateCoreRunner();
+
+    Supplier<ApiProcessPort> processes = ApiProcessSupervisor::new;
+
+    Function<DatabaseTarget, WorkerDatabasePort> workerDatabasePorts = MysqlWorkerDatabases::new;
+
+    ShutdownPort shutdown = new JvmShutdown();
+
     public static void main(String[] args) {
+        capNettyEventLoopThreads();
         int exitCode = new CommandLine(new ApiTestOrchestratorCli()).execute(args);
         System.exit(exitCode);
     }
 
+    static void capNettyEventLoopThreads() {
+        System.getProperties().putIfAbsent(NETTY_EVENT_LOOP_THREADS_PROPERTY, DEFAULT_NETTY_EVENT_LOOP_THREADS);
+    }
+
     @Override
     public Integer call() {
-        FrameworkConfig config = configPath == null ? new FrameworkConfig() : new FrameworkConfigLoader().load(configPath);
+        FrameworkConfig config = loadConfig();
         applyOverrides(config);
-        if (configPath != null) {
-            config.karate.systemProperties.put("ato.config", configPath.toAbsolutePath().toString());
+        TestRunRequest request = config.toTestRunRequest(paths);
+        if (threads != null && threads < 1) {
+            System.err.println("[engine:error] --threads must be at least 1");
+            return 1;
         }
+        if (shard != null) {
+            List<String> selected;
+            try {
+                selected = SuiteSplit.select(request.paths(), shard, timingsPath, Path.of("").toAbsolutePath());
+            } catch (IllegalArgumentException | IOException | UncheckedIOException e) {
+                System.err.println("[engine:error] " + e.getMessage());
+                return 1;
+            }
+            if (selected.isEmpty()) {
+                System.out.println("[engine] shard " + shard + " has no features to run");
+                return 0;
+            }
+            request = request.withPaths(selected);
+        }
+        warnOnParallelFalseTags(request.paths());
 
-        LogFilterRule filterRule = config.toLogFilterRule();
-        RequestLogCorrelator correlator = new RequestLogCorrelator();
-        ApiLogFormatter apiLogFormatter = new ApiLogFormatter(config.logging);
-        ApiProcessSpec apiSpec = noApi ? null : config.toApiProcessSpec();
+        List<AppSpec> apps;
+        DatabaseNames names;
+        WorkerDatabases workerDatabases;
+        try {
+            apps = config.toAppSpecs();
+            names = config.toDatabaseNames(worker);
+            config.toChildDatabaseEnv(names, key -> null);
+            workerDatabases = new WorkerDatabases(
+                    workerDatabasePorts.apply(config.toMysqlTarget()), names, config.toLogicalDatabases());
+        } catch (IllegalArgumentException e) {
+            System.err.println("[engine:error] " + e.getMessage());
+            return 1;
+        }
+        try (workerDatabases) {
+            return run(config, request, apps, names, workerDatabases);
+        }
+    }
 
-        try (ApiProcessSupervisor api = new ApiProcessSupervisor()) {
-            if (apiSpec != null) {
-                System.out.println("[api] starting: " + String.join(" ", apiSpec.command()));
-                api.start(apiSpec, event -> onApiLog(event, filterRule, correlator, apiLogFormatter, config.logging.failedOnly), line -> {
-                    if (!config.logging.failedOnly) {
-                        System.err.println("[api:stderr] " + line);
-                    }
-                });
-                if (!api.awaitReady(apiSpec)) {
-                    System.err.println("[api] failed to become ready: " + apiSpec.healthUrl());
-                    return 1;
+    private Integer run(
+            FrameworkConfig config, TestRunRequest request, List<AppSpec> apps, DatabaseNames names,
+            WorkerDatabases workerDatabases) {
+        if (worker == null) {
+            System.clearProperty(ApiTestOrchestrator.WORKER_PROPERTY);
+        } else {
+            System.setProperty(ApiTestOrchestrator.WORKER_PROPERTY, worker.toString());
+        }
+        try {
+            if (dropWorkerDatabases) {
+                workerDatabases.drop();
+                return 0;
+            }
+            if (names.perWorker()) {
+                if (!noApi) {
+                    apps.stream().filter(app -> app.dbEnv().isEmpty()).forEach(app -> System.err.println(
+                            "[engine:warn] app '" + app.name() + "' has no dbEnv, so it uses the logical databases,"
+                                    + " which every worker shares"));
                 }
-                System.out.println(ProgressLineFormatter.apiReady(apiSpec.healthUrl().toString()));
+                workerDatabases.prepare();
+                System.out.println("[engine] worker " + worker + " databases: " + String.join(", ", names.workerDatabases()));
             }
+        } catch (IllegalStateException | IllegalArgumentException | UncheckedIOException e) {
+            System.err.println("[engine:error] " + e.getMessage());
+            return 1;
+        }
+        ConsoleAppEvents events = new ConsoleAppEvents(
+                config.toLogFilterRule(), new ApiLogFormatter(config.logging), config.logging.failedOnly);
+        AppEnvironment environment = new AppEnvironment(
+                new DotenvParser(), System.getenv(), names::physical, config.toReplicaToPrimary());
+        RunKarateSuite suite = new RunKarateSuite(
+                karateRunner, new AppLauncher(processes, new HealthProbe(), environment, events, shutdown));
 
-            TestRunRequest request = config.toTestRunRequest(paths);
-            TestRunResult result = new KarateCoreRunner().run(request);
-            result.features().forEach(feature -> System.out.println(ProgressLineFormatter.featureLine(feature)));
-            if (!result.passed() && config.logging.failedOnly) {
-                System.out.println("[api] latest request logs:");
-                correlator.lastRequestLogs().forEach(event -> System.out.println(apiLogFormatter.indentedApiLine(event)));
+        SuiteOutcome outcome;
+        Runnable unregisterMocks = shutdown.register(ApiTestOrchestrator::stopProcessMockServers);
+        try {
+            outcome = suite.run(request, noApi ? List.of() : apps);
+        } catch (AppStartException e) {
+            System.err.println("[" + e.app() + "] " + e.getMessage());
+            return 1;
+        } finally {
+            unregisterMocks.run();
+        }
+        TestRunResult result = outcome.result();
+        result.features().forEach(feature -> System.out.println(ProgressLineFormatter.featureLine(feature)));
+        if (!outcome.passed() && config.logging.failedOnly) {
+            events.printLatestRequestLogs(noApi ? List.of() : apps);
+        }
+        printSummary(result);
+        outcome.crashes().forEach(crash -> System.out.println(
+                "[engine:error] app '" + crash.app() + "' exited with code " + crash.exitCode() + " during the run"));
+        boolean timingsWritten = recordTimings(result);
+        return outcome.passed() && timingsWritten ? 0 : 1;
+    }
+
+    private boolean recordTimings(TestRunResult result) {
+        if (writeTimingsPath == null) {
+            return true;
+        }
+        try {
+            SuiteSplit.writeTimings(writeTimingsPath, result.features(), Path.of("").toAbsolutePath());
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("[engine:error] could not write timings to " + writeTimingsPath + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    FrameworkConfig loadConfig() {
+        if (configPath == null) {
+            return new FrameworkConfig();
+        }
+        FrameworkConfig config = new FrameworkConfigLoader().load(configPath);
+        Path absolutePath = configPath.toAbsolutePath().normalize();
+        config.karate.systemProperties.put(ApiTestOrchestrator.CONFIG_PROPERTY, absolutePath.toString());
+        String presetPath = ApiTestOrchestrator.configPathFromEnvironment();
+        if (presetPath != null && !Path.of(presetPath).toAbsolutePath().normalize().equals(absolutePath)) {
+            System.err.println("[engine:warn] --config " + absolutePath + " overrides preset " + presetPath
+                    + " from -D" + ApiTestOrchestrator.CONFIG_PROPERTY + " or ATO_CONFIG");
+        }
+        System.setProperty(ApiTestOrchestrator.CONFIG_PROPERTY, absolutePath.toString());
+        return config;
+    }
+
+    static void warnOnParallelFalseTags(List<String> featurePaths) {
+        List<Path> featureFiles;
+        try {
+            featureFiles = FeatureFileLocator.locate(featurePaths);
+        } catch (IOException | UncheckedIOException e) {
+            System.err.println("[engine:warn] could not list feature files to scan for @parallel=false: " + e);
+            return;
+        }
+        for (Path file : featureFiles) {
+            try {
+                for (int line : ParallelFalseTagScanner.lineNumbers(Files.readString(file))) {
+                    System.err.println("[engine:warn] " + file + ":" + line
+                            + " @parallel=false is ignored by Karate v2, use @lock=<name> instead");
+                }
+            } catch (IOException e) {
+                System.err.println("[engine:warn] could not scan " + file + " for @parallel=false: " + e);
             }
-            printSummary(result);
-            return result.passed() ? 0 : 1;
         }
     }
 
@@ -111,18 +274,10 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         if (noColor) {
             config.logging.colors = false;
         }
-    }
-
-    private static void onApiLog(
-            LogEvent event,
-            LogFilterRule filterRule,
-            RequestLogCorrelator correlator,
-            ApiLogFormatter apiLogFormatter,
-            boolean failedOnly) {
-        correlator.accept(event);
-        if (!failedOnly && filterRule.includes(event)) {
-            System.out.println(apiLogFormatter.apiLine(event));
+        if (threads != null) {
+            config.karate.threads = threads;
         }
+        config.karate.outputDir = SuiteSplit.outputDir(config.karate.outputDir, shard, worker);
     }
 
     private static void printSummary(TestRunResult result) {

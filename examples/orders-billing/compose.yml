@@ -1,0 +1,28 @@
+name: ato-orders-billing
+
+services:
+  mysql:
+    image: mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    volumes:
+      - ./db:/db:ro
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "--host=127.0.0.1", "--protocol=tcp", "--silent"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  suite:
+    image: ${ATO_IMAGE:-ato-runner:example}
+    profiles: ["suite"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - .:/example:ro
+      - ./mocks:/mocks:ro
+    command: ["--config", "/example/api-test-orchestrator.yml"]

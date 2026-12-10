@@ -1,70 +1,56 @@
 package io.vtz.apitest.infrastructure.process;
 
+import io.vtz.apitest.domain.log.LogEvent;
 import io.vtz.apitest.domain.process.ApiProcessSpec;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
 class ApiProcessSupervisorTest {
+    private static final Duration EXIT_BOUND = Duration.ofSeconds(30);
+
     @Test
-    void slowStdoutSinkDoesNotBlockApiOutputDrain() {
-        assertTimeout(Duration.ofSeconds(4), () -> {
-            ApiProcessSupervisor supervisor = new ApiProcessSupervisor();
-            try {
-                ApiProcessSpec spec = spec(List.of("sh", "-c", "yes line | head -n 200000"), Duration.ofSeconds(5));
-                AtomicBoolean firstLine = new AtomicBoolean(true);
+    void slowStdoutSinkDoesNotBlockApiOutputDrain() throws InterruptedException {
+        ApiProcessSupervisor supervisor = new ApiProcessSupervisor();
+        try (BlockingConsumer<LogEvent> blockedSink = new BlockingConsumer<>()) {
+            ApiProcessSpec spec = spec(List.of("sh", "-c", "yes line | head -n 200000"), Duration.ofSeconds(5));
 
-                supervisor.start(spec, event -> {
-                    if (firstLine.getAndSet(false)) {
-                        try {
-                            Thread.sleep(10_000);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
-                }, line -> {
-                });
+            supervisor.start(spec, blockedSink, line -> {
+            });
 
-                waitUntilNotRunning(supervisor, Duration.ofSeconds(2));
+            waitUntilNotRunning(supervisor, EXIT_BOUND);
 
-                assertFalse(supervisor.isRunning());
-                assertEquals(0, supervisor.stop());
-            } finally {
-                supervisor.stop();
-            }
-        });
+            assertFalse(supervisor.isRunning(), "the process cannot exit while its stdout is not drained");
+            assertEquals(0, supervisor.stop());
+        } finally {
+            supervisor.stop();
+        }
     }
 
     @Test
-    void awaitReadyReturnsPromptlyWhenProcessExits() {
-        assertTimeout(Duration.ofSeconds(3), () -> {
-            ApiProcessSupervisor supervisor = new ApiProcessSupervisor();
-            try {
-                ApiProcessSpec spec = spec(List.of("sh", "-c", "exit 7"), Duration.ofSeconds(10));
-                supervisor.start(spec, event -> {
-                }, line -> {
-                });
+    void awaitReadyDoesNotWaitForTheHealthTimeoutWhenProcessExits() {
+        ApiProcessSupervisor supervisor = new ApiProcessSupervisor();
+        try {
+            ApiProcessSpec spec = spec(List.of("sh", "-c", "exit 7"), Duration.ofMinutes(10));
+            supervisor.start(spec, event -> {
+            }, line -> {
+            });
 
-                long started = System.nanoTime();
-                boolean ready = supervisor.awaitReady(spec);
-                long elapsedMillis = Duration.ofNanos(System.nanoTime() - started).toMillis();
-
-                assertFalse(ready);
-                assertFalse(supervisor.isRunning());
-                assertTrue(elapsedMillis < 2_000, "readiness should stop before the full health timeout");
-            } finally {
-                supervisor.stop();
-            }
-        });
+            assertFalse(supervisor.awaitReady(spec));
+            assertFalse(supervisor.isRunning());
+        } finally {
+            supervisor.stop();
+        }
     }
 
     @Test

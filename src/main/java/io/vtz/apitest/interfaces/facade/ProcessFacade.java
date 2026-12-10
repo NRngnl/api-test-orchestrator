@@ -15,6 +15,8 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 /**
  * JavaScript-facing exec helper. Accepts an options map {@code {args, envFile,
@@ -32,11 +34,17 @@ public class ProcessFacade {
     private final CommandRunnerPort commandRunner;
     private final DotenvParser dotenvParser;
     private final ApiLogFormatter logFormatter;
+    private final Function<UnaryOperator<String>, Map<String, String>> databaseEnv;
 
-    public ProcessFacade(CommandRunnerPort commandRunner, DotenvParser dotenvParser, ApiLogFormatter logFormatter) {
+    public ProcessFacade(
+            CommandRunnerPort commandRunner,
+            DotenvParser dotenvParser,
+            ApiLogFormatter logFormatter,
+            Function<UnaryOperator<String>, Map<String, String>> databaseEnv) {
         this.commandRunner = commandRunner;
         this.dotenvParser = dotenvParser;
         this.logFormatter = logFormatter;
+        this.databaseEnv = databaseEnv;
     }
 
     public CommandResult execCmd(Map<String, Object> options) {
@@ -49,7 +57,16 @@ public class ProcessFacade {
         if (envFile != null && !envFile.isBlank()) {
             envDefaults.putAll(dotenvParser.parse(Path.of(envFile)));
         }
-        Map<String, String> envOverrides = toStringMap(options.get("env"));
+        Map<String, String> explicitEnv = toStringMap(options.get("env"));
+        UnaryOperator<String> effective = key -> {
+            String value = explicitEnv.get(key);
+            if (value == null) {
+                value = System.getenv(key);
+            }
+            return value == null ? envDefaults.get(key) : value;
+        };
+        Map<String, String> envOverrides = new LinkedHashMap<>(databaseEnv.apply(effective));
+        envOverrides.putAll(explicitEnv);
         String configuredLogPrefix = string(options.get("logPrefix"));
         String logPrefix = configuredLogPrefix == null ? DEFAULT_LOG_PREFIX : configuredLogPrefix;
         Duration timeout = timeout(options.get("timeoutSeconds"));

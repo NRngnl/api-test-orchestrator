@@ -1,0 +1,149 @@
+package io.vtz.apitest.infrastructure.db;
+
+import io.vtz.apitest.application.port.WorkerDatabasePort;
+import io.vtz.apitest.domain.db.DatabaseNames;
+import io.vtz.apitest.domain.db.DatabaseTarget;
+import io.vtz.apitest.domain.db.LogicalDatabase;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+
+public final class MysqlWorkerDatabases implements WorkerDatabasePort {
+    private static final int TEMPLATE_LOCK_TIMEOUT_SECONDS = 600;
+    private static final int WORKER_LOCK_TIMEOUT_SECONDS = 0;
+    private static final String SESSION_LIVES_LONG = "SET SESSION wait_timeout = 31536000";
+
+    private final DatabaseTarget setup;
+    private final Map<String, Connection> workerLocks = new HashMap<>();  
+
+    public MysqlWorkerDatabases(DatabaseTarget setup) {
+        this.setup = setup;
+    }
+
+    @Override
+    public void provision(LogicalDatabase database, DatabaseNames names) {
+        String workerName = names.physical(database.name());
+        requireWorkerName(workerName);
+        String lock = "ato:" + database.name();
+        try {
+            holdWorker(workerName);
+            try (Connection lockSession = open()) {
+                if (!acquire(lockSession, lock, TEMPLATE_LOCK_TIMEOUT_SECONDS)) {
+                    throw new IllegalStateException(
+                            "Timed out after " + TEMPLATE_LOCK_TIMEOUT_SECONDS + " s waiting for lock " + lock);
+                }
+                try {
+                    TemplateLoader.ensureCurrent(this::open, database, names);
+                    try (Connection session = open()) {
+                        SchemaCloner.clone(session, names.template(database.name()), workerName, names.physicalByTemplate());
+                    }
+                } finally {
+                    release(lockSession, lock);
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to create " + workerName + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void drop(String workerName) {
+        requireWorkerName(workerName);
+        try {
+            Connection session = holdWorker(workerName);
+            Sql.execute(session, "SET SESSION FOREIGN_KEY_CHECKS = 0");
+            Sql.execute(session, "DROP DATABASE IF EXISTS " + Sql.quote(workerName));
+            releaseWorker(workerName);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to drop " + workerName + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        workerLocks.values().forEach(MysqlWorkerDatabases::closeQuietly);
+        workerLocks.clear();
+    }
+
+    private synchronized Connection holdWorker(String workerName) throws SQLException {
+        Connection held = workerLocks.get(workerName);
+        if (held != null) {
+            return held;
+        }
+        Connection session = open();
+        try {
+            Sql.execute(session, SESSION_LIVES_LONG);
+            if (!acquire(session, workerLockName(workerName), WORKER_LOCK_TIMEOUT_SECONDS)) {
+                throw new IllegalStateException("Another process is using " + workerName
+                        + ". Use another --worker number, or wait for that process to end");
+            }
+        } catch (SQLException | RuntimeException e) {
+            closeQuietly(session);
+            throw e;
+        }
+        workerLocks.put(workerName, session);
+        return session;
+    }
+
+    private synchronized void releaseWorker(String workerName) {
+        closeQuietly(workerLocks.remove(workerName));
+    }
+
+    private Connection open() throws SQLException {
+        if (setup == null) {
+            throw new IllegalStateException("mysql.jdbcUrl is required to create or drop worker databases");
+        }
+        Properties properties = new Properties();
+        properties.setProperty("allowMultiQueries", "true");
+        if (setup.username() != null) {
+            properties.setProperty("user", setup.username());
+        }
+        if (setup.password() != null) {
+            properties.setProperty("password", setup.password());
+        }
+        return DriverManager.getConnection(setup.jdbcUrl(), properties);
+    }
+
+    private static boolean acquire(Connection connection, String lock, int timeoutSeconds) throws SQLException {
+        return Sql.firstColumn(connection, "SELECT GET_LOCK(?, " + timeoutSeconds + ")", lock).equals(List.of("1"));
+    }
+
+    private static void release(Connection connection, String lock) throws SQLException {
+        Sql.rows(connection, "SELECT RELEASE_LOCK(?)", lock);
+    }
+
+    private static String workerLockName(String workerName) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(workerName.getBytes(StandardCharsets.UTF_8));
+            return "ato:w:" + HexFormat.of().formatHex(digest, 0, 16);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void closeQuietly(Connection connection) {
+        if (connection == null) {
+            return;
+        }
+        try {
+            connection.close();
+        } catch (SQLException e) {
+            System.err.println("[engine:warn] could not close a worker database session: " + e.getMessage());
+        }
+    }
+
+    private static void requireWorkerName(String name) {
+        if (name == null || !DatabaseNames.WORKER_DATABASE.matcher(name).matches()) {
+            throw new IllegalArgumentException("Not a worker database name: " + name);
+        }
+    }
+}

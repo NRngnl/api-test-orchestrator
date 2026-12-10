@@ -3,6 +3,7 @@ package io.vtz.apitest.interfaces.facade;
 import io.vtz.apitest.application.port.MockServerPort;
 import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
+import io.vtz.apitest.domain.mock.StopMode;
 
 import java.util.List;
 import java.util.Map;
@@ -13,24 +14,34 @@ public class MockServerFacade {
 
     private final MockServerPort mockServers;
     private final Map<String, String> variables;
+    private final StopMode stopMode;
+    private final boolean keepAlive;
 
     public MockServerFacade(MockServerPort mockServers) {
-        this(mockServers, System.getenv());
+        this(mockServers, StopMode.FAST, false);
+    }
+
+    public MockServerFacade(MockServerPort mockServers, StopMode stopMode, boolean keepAlive) {
+        this(mockServers, System.getenv(), stopMode, keepAlive);
     }
 
     MockServerFacade(MockServerPort mockServers, Map<String, String> variables) {
+        this(mockServers, variables, StopMode.FAST, false);
+    }
+
+    MockServerFacade(MockServerPort mockServers, Map<String, String> variables, StopMode stopMode, boolean keepAlive) {
         this.mockServers = mockServers;
         this.variables = Map.copyOf(variables == null ? Map.of() : variables);
+        this.stopMode = stopMode == null ? StopMode.FAST : stopMode;
+        this.keepAlive = keepAlive;
     }
 
     public RunningMockServer start(Map<String, Object> options) {
-        // The registry owns fixed-port replacement (serialized under its per-port lock); a second
-        // uncoordinated eviction here would race a concurrent start/stop on that port.
-        return mockServers.start(toSpec(options, variables));
+        return mockServers.start(toSpec(options, variables, stopMode, keepAlive));
     }
 
     public RunningMockServer start(String feature) {
-        return mockServers.start(MockServerSpec.dynamicPort(feature));
+        return mockServers.start(MockServerSpec.dynamicPort(feature, stopMode, keepAlive));
     }
 
     public void stop(String id) {
@@ -53,7 +64,8 @@ public class MockServerFacade {
         return mockServers.getVariable(port, key);
     }
 
-    private static MockServerSpec toSpec(Map<String, Object> options, Map<String, String> variables) {
+    private static MockServerSpec toSpec(
+            Map<String, Object> options, Map<String, String> variables, StopMode stopMode, boolean keepAlive) {
         String feature = string(options.getOrDefault("feature", options.get("mock")));
         int port = integer(options.get("port"), 0);
         boolean ssl = bool(options.get("ssl"), false);
@@ -91,7 +103,9 @@ public class MockServerFacade {
                 pathPrefix,
                 javaBridgeEnabled,
                 requestExpressionsEnabled,
-                argMap);
+                argMap,
+                stopMode,
+                keepAlive);
     }
 
     private static String string(Object value) {

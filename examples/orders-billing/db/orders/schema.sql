@@ -1,0 +1,6 @@
+CREATE TABLE purchase_orders (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  item VARCHAR(100) NOT NULL,
+  amount INT NOT NULL,
+  status VARCHAR(30) NOT NULL
+);

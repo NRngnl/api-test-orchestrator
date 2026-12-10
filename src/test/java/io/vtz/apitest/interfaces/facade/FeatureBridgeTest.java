@@ -104,7 +104,7 @@ class FeatureBridgeTest {
     }
 
     private static ProcessFacade processFacade(CommandRunnerPort runner) {
-        return new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()));
+        return new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()), effective -> Map.of());
     }
 
     private static class RecordingCommandRunnerPort implements CommandRunnerPort {

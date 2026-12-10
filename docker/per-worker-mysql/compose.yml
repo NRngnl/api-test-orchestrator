@@ -1,0 +1,41 @@
+x-mysql: &mysql
+  image: ${ATO_MYSQL_IMAGE:-mysql:8.0}
+  environment:
+    MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+    MYSQL_ROOT_PASSWORD: ${ATO_MYSQL_ROOT_PASSWORD:-}
+    MYSQL_DATABASE: ${ATO_MYSQL_DATABASE:?set ATO_MYSQL_DATABASE to the database the seed files load into}
+    LANG: ${ATO_LANG:-C.UTF-8}
+  volumes:
+    - ${ATO_INITDB_DIR:?set ATO_INITDB_DIR to the directory with the seed .sql files}:/docker-entrypoint-initdb.d:ro
+  tmpfs:
+    - /var/lib/mysql
+  healthcheck:
+    test: ["CMD", "mysqladmin", "ping", "--host=127.0.0.1", "--protocol=tcp", "--silent"]
+    interval: 2s
+    timeout: 3s
+    retries: 60
+
+services:
+  mysql:
+    <<: *mysql
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW"]
+
+  mysql-replica:
+    <<: *mysql
+    command: ["--server-id=2", "--relay-log=relay-bin"]
+
+  replica-setup:
+    image: ${ATO_MYSQL_IMAGE:-mysql:8.0}
+    profiles: ["setup"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mysql-replica:
+        condition: service_healthy
+    environment:
+      MYSQL_PWD: ${ATO_MYSQL_ROOT_PASSWORD:-}
+      MYSQL_ROOT_PASSWORD: ${ATO_MYSQL_ROOT_PASSWORD:-}
+      MYSQL_DATABASE: ${ATO_MYSQL_DATABASE}
+    volumes:
+      - ${ATO_REPLICA_SETUP:-./replica-setup.sh}:/replica-setup.sh:ro
+    entrypoint: ["sh", "/replica-setup.sh"]

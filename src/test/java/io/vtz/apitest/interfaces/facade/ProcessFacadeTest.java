@@ -8,7 +8,11 @@ import io.vtz.apitest.domain.process.ExecCommandSpec;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.interfaces.cli.ApiLogFormatter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -124,8 +128,45 @@ class ProcessFacadeTest {
         assertNull(runner.lastSpec);
     }
 
+    @Test
+    void databaseEnvIsAppliedAsOverridesBelowTheCallersOwnEnv() {
+        RecordingCommandRunnerPort runner = new RecordingCommandRunnerPort();
+        ProcessFacade facade = new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()),
+                effective -> Map.of("ORDERS_DB", "orders_w3", "BILLING_DB", "billing_w3"));
+
+        facade.execCmd(Map.of("args", List.of("echo"), "env", Map.of("BILLING_DB", "explicit", "OTHER", "x")));
+
+        assertEquals(Map.of("ORDERS_DB", "orders_w3", "BILLING_DB", "explicit", "OTHER", "x"), runner.lastSpec.envOverrides());
+    }
+
+    @Test
+    void databaseEnvSeesTheEffectiveValuesOfTheCallersEnvAndEnvFile(@TempDir Path directory) throws IOException {
+        RecordingCommandRunnerPort runner = new RecordingCommandRunnerPort();
+        Path envFile = Files.writeString(directory.resolve("batch.env"), "FROM_FILE=file-host\nFROM_BOTH=file-value\n");
+        ProcessFacade facade = new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()),
+                effective -> Map.of(
+                        "A", String.valueOf(effective.apply("FROM_FILE")),
+                        "B", String.valueOf(effective.apply("FROM_BOTH")),
+                        "C", String.valueOf(effective.apply("MISSING_EVERYWHERE"))));
+
+        facade.execCmd(Map.of("args", List.of("echo"), "envFile", envFile.toString(), "env", Map.of("FROM_BOTH", "explicit")));
+
+        assertEquals(Map.of("A", "file-host", "B", "explicit", "C", "null", "FROM_BOTH", "explicit"),
+                runner.lastSpec.envOverrides());
+    }
+
+    @Test
+    void withoutDatabaseEnvTheCallersEnvIsPassedUnchanged() {
+        RecordingCommandRunnerPort runner = new RecordingCommandRunnerPort();
+        ProcessFacade facade = processFacade(runner);
+
+        facade.execCmd(Map.of("args", List.of("echo"), "env", Map.of("OTHER", "x")));
+
+        assertEquals(Map.of("OTHER", "x"), runner.lastSpec.envOverrides());
+    }
+
     private static ProcessFacade processFacade(RecordingCommandRunnerPort runner) {
-        return new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()));
+        return new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()), effective -> Map.of());
     }
 
     private static class RecordingCommandRunnerPort implements CommandRunnerPort {

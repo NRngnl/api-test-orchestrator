@@ -15,6 +15,8 @@ It replaces process-wrapper style monitoring with a library-first design:
 - API process logs are parsed, filtered, correlated, and summarized by Java.
 - Feature files call a small facade exposed by a thin `karate-config.js`.
 
+Coding agents can load [skills/api-test-orchestrator/SKILL.md](skills/api-test-orchestrator/SKILL.md), an Agent Skill that covers setup, the facade API and common failures.
+
 ## Thin `karate-config.js`
 
 ```javascript
@@ -67,6 +69,269 @@ function fn() {
   };
 }
 ```
+
+## Where Feature Config Comes From
+
+`ApiTestOrchestrator.fromEnvironment()` reads the config file named by the
+`ato.config` system property, then by the `ATO_CONFIG` environment variable.
+With neither it uses defaults, plus a database target when `ATO_JDBC_URL` is set.
+
+The CLI sets `ato.config` to the absolute path given with `--config` before it
+starts Karate, so features read the same file as the CLI: `karate.*`,
+`database.*` and every other key. An explicit `--config` wins over a different
+`-Dato.config` or `ATO_CONFIG`, and the CLI then prints one `[engine:warn]` line
+on stderr naming both paths. If your code starts Karate without this CLI, set
+`ato.config` or `ATO_CONFIG` yourself.
+
+## `@parallel=false` Is Ignored
+
+Karate v2 ignores `@parallel=false` and uses `@lock=<name>` instead. Karate logs
+its own warning for the tag. So that every occurrence is listed with its place,
+the CLI also scans the feature files it passes to Karate before the run and prints
+`[engine:warn] <file>:<line> @parallel=false is ignored by Karate v2, use @lock=<name> instead`
+on stderr for each occurrence on a tag line. The warning does not fail the run.
+
+The scan covers positional paths, or `karate.defaultPaths` when none are given.
+It reads files and walks directories recursively, resolves relative paths
+against the JVM working directory as Karate does, and skips `classpath:` paths. Comments, step text
+and doc strings are not reported.
+
+## Running Several Apps
+
+`apps` starts one process per entry, so a scenario can call app A, then app B,
+then check database rows. The legacy `api` key still works and behaves as one
+app named `api`. Setting both `api` and `apps.api` is an error.
+
+```yaml
+apps:
+  orders:
+    command: [/opt/orders/server]
+    envFile: /opt/orders/.env
+    environment: { PORT: "8081" }
+    dbEnv: { ORDERS_DB_NAME: orders }
+    baseUrl: http://localhost:8081
+    healthPath: /health
+  billing:
+    command: [/opt/billing/server]
+    environment: { PORT: "8082" }
+    baseUrl: http://localhost:8082
+    dependsOn: [orders]
+```
+
+```gherkin
+* url ato.apps().url('orders')
+```
+
+- `command` and `baseUrl` are required. `workingDir`, `healthPath` (default `/`),
+  `healthTimeout` (seconds, 30), `healthIntervalMillis` (250) and `stopGraceSeconds`
+  (5) are optional. Names in `dependsOn` must exist, and cycles are rejected.
+- Environment, lowest to highest precedence: the inherited environment, `envFile`,
+  `environment`, `dbEnv`. Nothing overrides `dbEnv`. This is the reverse of
+  `execCmd`, where the parent environment wins. `dbEnv` maps an environment key to
+  a database name. It is written as given, unless `--worker` renames it (see
+  [Parallel Workers and Databases](#parallel-workers-and-databases)).
+- An app starts when every app in its `dependsOn` is healthy, and apps with no
+  pending dependency start in parallel. Stop runs in reverse order, in parallel
+  within a level. ato sends SIGTERM to the whole process tree, then SIGKILL to what
+  is left after `stopGraceSeconds`. ato records an app's child processes at each
+  health check. A child started after the last check, or by an app whose main process
+  exits within milliseconds of starting, keeps running when that process exits first.
+- Healthy means `GET baseUrl + healthPath` answers with a status below 500, so a
+  404 is healthy and a 503 is not. A refused connection is retried until
+  `healthTimeout`. The legacy `api` key keeps its TCP check on `healthUrl`.
+- An app that exits before it is healthy fails the run with its name, exit code
+  and last output lines, before Karate starts. An app that exits during the run
+  prints one `[engine:error]` line and makes the exit code non-zero. The run is
+  not interrupted.
+- Output lines carry the prefix `[<name>] `. `--no-api` starts none of the apps.
+- On SIGTERM or SIGINT (CI cancel, `docker stop`), ato stops every started app's process tree and every mock once, within 20 seconds, then the JVM exits. Apps stop in parallel with a grace of at most 2 seconds, whatever `stopGraceSeconds` says, and are then killed.
+
+A runnable two-app suite with a mock, database fixtures and a two-worker run is in
+[examples/orders-billing](examples/orders-billing/README.md).
+
+## Parallel Workers and Databases
+
+Parallel workers cannot share one database, because fixtures truncate tables and use
+fixed ids. `--worker <n>` gives each worker its own copy of every database listed
+under `databases`, in one MySQL instance. Without `--worker`, every name stays as it is.
+
+```yaml
+mysql:
+  jdbcUrl: jdbc:mysql://${DB_HOST}:3306/
+  username: ${DB_USER}
+  password: ${DB_PASSWORD}
+  replicaToPrimary: true
+databases:
+  orders:
+    initSql: [db/orders/schema.sql, db/orders/seed]
+  billing:
+    initSql: [db/billing]
+database:
+  targets:
+    orders:
+      jdbcUrl: jdbc:mysql://${DB_HOST}:3306/orders
+apps:
+  orders:
+    command: [/opt/orders/server]
+    baseUrl: http://localhost:8081
+    environment: { ORDERS_DB_HOST: "${DB_HOST}:3306", ORDERS_REPLICA_HOST: "replica:3306" }
+    dbEnv: { ORDERS_DB_NAME: orders, ORDERS_REPLICA_DB_NAME: orders }
+    replicaEnv: { ORDERS_REPLICA_HOST: ORDERS_DB_HOST }
+```
+
+The shaded JAR has no MySQL driver, so run these through the runner image or put Connector/J on the classpath (see the release section).
+
+```bash
+java -jar api-test-orchestrator.jar --config ato.yml --worker 3 features/
+java -jar api-test-orchestrator.jar --config ato.yml --worker 3 --drop-worker-databases
+```
+
+- `mysql` is the connection used to create and drop databases. Its user needs
+  privileges to create, read and drop `<name>_tpl`, `<name>_w<n>` and `ato_meta`, and
+  to take MySQL locks.
+- `initSql` lists files or directories, loaded in the listed order. A directory loads
+  its `*.sql` files in file name order, without subdirectories. Each file is sent as
+  one multi-statement request into an empty database, so it must fit in
+  `max_allowed_packet`. A file with `USE`, `CREATE DATABASE`, `DROP DATABASE` or
+  `DELIMITER` is refused before anything is loaded. A load that still leaves another
+  database as the current one fails and is not recorded.
+- ato loads each `initSql` into the template `<name>_tpl` once per MySQL instance and
+  records a SHA-256 of the file names, contents and logical names in
+  `ato_meta.templates`. A start with the same sources reuses it, and a changed source
+  reloads it. Do not run suites against a template.
+- `--worker n` drops and recreates `<name>_w<n>` as a copy of the template on every
+  start: tables from `SHOW CREATE TABLE` (indexes, foreign keys, generated columns,
+  `AUTO_INCREMENT` counters), then the rows, then views and triggers. A template with
+  stored routines or events is refused. Workers that start together take turns on a
+  MySQL lock per logical database, so the template loads once.
+- A worker number is used by one process at a time. The process holds a MySQL lock
+  for `<name>_w<n>` until it ends, and MySQL releases it if the process dies. A second
+  start or `--drop-worker-databases` on the same number fails at once and leaves the
+  databases as they are. Two suites that share one MySQL need disjoint worker numbers.
+- `initSql` may qualify names with a logical database, as `orders.items` in a foreign
+  key, view or trigger of `billing`. ato loads those names as the template of that
+  database and clones them as the worker's database, so the logical databases are
+  never read or written. List a database after the databases it references. Write
+  `name.table` without spaces around the dot. A template with a table or view named
+  like a logical database, or with a view, foreign key or trigger that still names
+  one, is refused.
+- ato never creates, changes or drops the logical database `<name>`. Logical names
+  must not end in `_w<digits>` or `_tpl`, and `ato_meta` is reserved. Worker numbers
+  are 0 or more. `--drop-worker-databases` drops only that worker's databases and
+  exits without running.
+- The worker name reaches `dbEnv` values, `database` targets whose JDBC URL names
+  exactly a logical database, `execCmd` children, which get the `dbEnv` of all apps
+  below the `env` option of the call, and the SQL that features run through `dbQuery`
+  and `dbUpdate`. There, `orders.items` becomes `orders_w3.items` for each configured
+  logical name. String literals, comments and a column such as `x.orders.id` are left
+  alone. `insertSafe` and `truncateTable` take plain table names. `ato.dbName('orders')`
+  returns `orders_w3` for SQL built with `'delete from ' + ato.dbName('orders') + '.items'`.
+- `dbEnv` and `replicaEnv` belong to `apps` and to the legacy `api` key. With
+  `--worker`, ato warns for each started app without `dbEnv`, because that app keeps
+  using the logical databases, which every worker shares. Two apps that map one key to
+  different databases are refused when `--worker` renames either of them.
+- `replicaEnv` maps a replica key to the primary key whose final value it copies, such
+  as host, user and password. It applies to apps and to `execCmd` children while
+  `mysql.replicaToPrimary` is `true` (default), and is ignored when `false`. A copied
+  key without a value fails an app's start and is skipped for an `execCmd` child. List
+  the replica database name in `dbEnv`, so it gets the worker name either way. `database`
+  targets have no replica mapping. A suite that calls `MASTER_POS_WAIT` through a replica
+  target gets `NULL` from a server that is not a replica, so it needs a real replica.
+- Hardcoded JDBC URLs in features and server-wide state (`SET GLOBAL`, named locks,
+  `MASTER_POS_WAIT`, `performance_schema`) are shared by every worker in one instance.
+  A suite that depends on them needs one MySQL instance per worker, see below. ato then
+  leaves every name alone: leave out `databases`, or run without `--worker`.
+- Without this CLI, set `-Dato.worker=<n>` so that facades use the same names.
+- Tests against a real MySQL run when `ATO_TEST_MYSQL_URL` is set, with
+  `ATO_TEST_MYSQL_USER` and `ATO_TEST_MYSQL_PASSWORD`. CI sets them from a MySQL
+  service container.
+
+### One MySQL per Worker
+
+`docker/per-worker-mysql/compose.yml` starts a primary and a real replica per worker.
+Each worker is a Compose project with its own network, on which the services answer
+to the names `mysql` and `mysql-replica`, so suites keep their host names, ports,
+database names and credentials, and no SQL is rewritten. The data directories are in
+tmpfs. Both nodes load the seed files in `ATO_INITDB_DIR` into `ATO_MYSQL_DATABASE`,
+then the `replica-setup` service starts replication, with
+`docker/per-worker-mysql/replica-setup.sh` or the script in `ATO_REPLICA_SETUP`.
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `ATO_INITDB_DIR` | required | directory with the seed `.sql` files, loaded by both nodes |
+| `ATO_MYSQL_DATABASE` | required | database the seed files load into |
+| `ATO_MYSQL_ROOT_PASSWORD` | empty | root password of both nodes, for throwaway databases only |
+| `ATO_LANG` | `C.UTF-8` | `LANG` of both nodes |
+| `ATO_MYSQL_IMAGE` | `mysql:8.0` | image of all three services |
+| `ATO_REPLICA_SETUP` | `replica-setup.sh` | script run by `replica-setup`, which gets `MYSQL_ROOT_PASSWORD` and `MYSQL_DATABASE` |
+
+Server configuration and extra mounts go in a second Compose file, for example a
+`conf.d` directory on `mysql` and `mysql-replica` and schema directories on
+`replica-setup`.
+
+```bash
+export ATO_INITDB_DIR=$PWD/db/seed ATO_MYSQL_DATABASE=orders
+docker compose -f docker/per-worker-mysql/compose.yml -p ato-w3 up -d --wait mysql mysql-replica
+docker compose -f docker/per-worker-mysql/compose.yml -p ato-w3 run --rm replica-setup
+docker compose -f docker/per-worker-mysql/compose.yml -p ato-w3 down -v
+```
+
+Run the suite container with `--network ato-w3_default` and without `--worker`.
+Each start initializes the data directories and loads the seed again. Copying a
+seeded data directory into tmpfs instead is not provided. The default script
+reads `SHOW BINARY LOG STATUS` and falls back to `SHOW MASTER STATUS`.
+
+## Splitting a Suite
+
+`--shard k/n` runs shard `k` of `n` (1-based) of the feature files, so CI can split a
+suite across runners. `--threads <n>` overrides `karate.threads`.
+
+```bash
+java -jar api-test-orchestrator.jar --config ato.yml --shard 2/4 \
+  --timings timings.json --write-timings timings.json --threads 4 features/
+```
+
+- The shard takes the feature files the CLI would pass to Karate: positional paths,
+  or `karate.defaultPaths`. Directories are walked, and a `:<line>` selector is dropped,
+  so the whole file runs. `classpath:` paths are refused, because they cannot be listed.
+- Features are assigned longest first: each goes to the shard with the least total
+  duration so far. A feature missing from `--timings` counts as the median of the known
+  durations, or 1 second when the file is absent or empty. Ties go to the lowest shard
+  number, and equal durations are ordered by path, so every runner computes the same split.
+  Every feature lands in exactly one shard.
+- A shard with no features prints `[engine] shard k/n has no features to run` and exits 0.
+- `--timings` is a JSON object of path to seconds, with paths relative to the working
+  directory and `/` separators (a path outside it stays absolute):
+  `{"features/a.feature": 12.5, "features/b.feature": 3.0}`.
+- `--write-timings` merges the durations of the features that ran into that file after
+  the run. Features that ran replace their entries and the others stay. Keys are sorted
+  and the layout is fixed, so the same results give the same bytes.
+- With `--shard` or `--worker`, the Karate output directory gets a suffix, such as
+  `target/karate-reports/shard-2-of-4`, `.../worker-3` or `.../shard-2-of-4-worker-3`,
+  so parallel runs on one machine do not overwrite each other.
+
+A shard writes only its own features. Upload each shard's file and combine them with
+`jq -S -s add shard-*.json > timings.json` for the next run. Example matrix:
+
+```yaml
+strategy:
+  matrix:
+    shard: [1, 2, 3, 4]
+steps:
+  - run: >
+      java -jar api-test-orchestrator.jar --config ato.yml
+      --shard ${{ matrix.shard }}/4
+      --timings timings.json --write-timings timings-${{ matrix.shard }}.json
+      features/
+```
+
+## Restarting a Mock on the Same Port
+
+Mocks send `Connection: close` by default, so a scenario can stop a fixed-port
+mock, start it again on the same port and call it with the same HTTP client.
+`karate.mockStopMode` (`fast` or `wait`) and `karate.mockKeepAlive` change this.
+[docs/mock-servers.md](docs/mock-servers.md) has the details: response headers,
+stop modes, and the port placeholder ato keeps on Linux.
 
 ## Project-Specific Rules
 
@@ -121,6 +386,39 @@ java -jar target/api-test-orchestrator-0.1.0-SNAPSHOT.jar \
   --config examples/api-test-orchestrator.yml \
   /tests/create_case.feature
 ```
+
+## JVM Thread Footprint
+
+The CLI sets `io.netty.eventLoopThreads` to `2` before Karate loads Netty, unless
+the property is already set. Karate gives every mock its own Netty worker group,
+sized at twice the processor count by default, so on a 10-core host each live mock
+can hold 20 worker threads.
+
+Override it with `JAVA_OPTS`, which the runner image entrypoint passes to `java`:
+`JAVA_OPTS="-Dio.netty.eventLoopThreads=N"`. A `-D` on the `java` command line or
+in `JAVA_TOOL_OPTIONS` also wins. If your code starts Karate without this CLI,
+ato does not set the property, so set it yourself before Karate starts.
+
+Measured in the runner image on a 10-core host (median of 3 runs; 4 parallel
+features, 40 mocks, 8 requests per mock, 100 ms response delay):
+
+| Setting | Peak threads | Median threads | Netty workers at peak | Wall time |
+| --- | --- | --- | --- | --- |
+| Netty default (2 x cores) | 131 | 74 | 80 | 11.14 s |
+| ato default (`2`) | 76 | 57.5 | 24 | 11.21 s |
+| ato default plus `-XX:ActiveProcessorCount=2` | 50 | 43 | 16 | 11.15 s |
+
+The wall time differences (at most 0.07 s) are inside the spread (0.16 s). The
+suite waits on the delayed responses and the JVM used 0.56 to 0.70 of one core.
+
+`-XX:ActiveProcessorCount=2` in `JAVA_OPTS` is optional. It lowers every thread
+count the JVM sizes from the processor count, including the virtual-thread
+scheduler (11 carrier threads at peak, 3 with the option). The CLI does not set
+it, because it changes `Runtime.availableProcessors()` for the whole JVM and so
+limits the scheduler that runs parallel Karate features. Without
+response delay (320 mocks, 30 requests each, `karate.threads: 4`) the JVM used 5.8
+cores on average, 3.8 with the option, and the wall time went from 6.93 s to 7.30 s
+(median of 3 runs).
 
 ## API JSON Log Colors
 
