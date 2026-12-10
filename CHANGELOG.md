@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-10
+
+### Added
+
+- `skills/api-test-orchestrator/SKILL.md`, an agent skill that teaches coding
+  agents how to set up, run and debug ato suites. The README links it.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
@@ -49,5 +56,6 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - JDBC pools are shared per target for the life of the process.
 
+[0.2.1]: https://github.com/NRngnl/api-test-orchestrator/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NRngnl/api-test-orchestrator/compare/v0.1.6...v0.2.0
 [0.1.6]: https://github.com/NRngnl/api-test-orchestrator/releases/tag/v0.1.6
