@@ -22,6 +22,9 @@ public final class WorkerDatabases implements AutoCloseable {
         for (LogicalDatabase database : databases) {
             port.provision(database, names);
         }
+        if (!databases.isEmpty()) {
+            port.awaitReplica();
+        }
     }
 
     public void drop() {

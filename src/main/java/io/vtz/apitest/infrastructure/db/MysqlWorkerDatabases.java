@@ -20,13 +20,26 @@ import java.util.Properties;
 public final class MysqlWorkerDatabases implements WorkerDatabasePort {
     private static final int TEMPLATE_LOCK_TIMEOUT_SECONDS = 600;
     private static final int WORKER_LOCK_TIMEOUT_SECONDS = 0;
+    private static final int REPLICA_WAIT_TIMEOUT_SECONDS = 60;
     private static final String SESSION_LIVES_LONG = "SET SESSION wait_timeout = 31536000";
 
     private final DatabaseTarget setup;
+    private final DatabaseTarget replica;
+    private final int replicaWaitTimeoutSeconds;
     private final Map<String, Connection> workerLocks = new HashMap<>();  
 
     public MysqlWorkerDatabases(DatabaseTarget setup) {
+        this(setup, null);
+    }
+
+    public MysqlWorkerDatabases(DatabaseTarget setup, DatabaseTarget replica) {
+        this(setup, replica, REPLICA_WAIT_TIMEOUT_SECONDS);
+    }
+
+    MysqlWorkerDatabases(DatabaseTarget setup, DatabaseTarget replica, int replicaWaitTimeoutSeconds) {
         this.setup = setup;
+        this.replica = replica;
+        this.replicaWaitTimeoutSeconds = replicaWaitTimeoutSeconds;
     }
 
     @Override
@@ -52,6 +65,20 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
             }
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to create " + workerName + ": " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void awaitReplica() {
+        if (replica == null) {
+            return;
+        }
+        String replicaUrl = ReplicaCatchUp.withoutCredentials(replica.jdbcUrl());
+        try (Connection replicaSession = openReplica(replicaUrl); Connection primarySession = open()) {
+            ReplicaCatchUp.await(primarySession, replicaSession, replicaUrl, replicaWaitTimeoutSeconds);
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "Failed to read the primary's binary log position or wait for the replica " + replicaUrl + ": " + ReplicaCatchUp.withoutCredentials(e.getMessage()), e);
         }
     }
 
@@ -98,19 +125,32 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
         closeQuietly(workerLocks.remove(workerName));
     }
 
+    private Connection openReplica(String replicaUrl) {
+        try {
+            return open(replica);
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "Cannot connect to the replica " + replicaUrl + ": " + ReplicaCatchUp.withoutCredentials(e.getMessage()), e);
+        }
+    }
+
     private Connection open() throws SQLException {
         if (setup == null) {
             throw new IllegalStateException("mysql.jdbcUrl is required to create or drop worker databases");
         }
+        return open(setup);
+    }
+
+    private static Connection open(DatabaseTarget target) throws SQLException {
         Properties properties = new Properties();
         properties.setProperty("allowMultiQueries", "true");
-        if (setup.username() != null) {
-            properties.setProperty("user", setup.username());
+        if (target.username() != null) {
+            properties.setProperty("user", target.username());
         }
-        if (setup.password() != null) {
-            properties.setProperty("password", setup.password());
+        if (target.password() != null) {
+            properties.setProperty("password", target.password());
         }
-        return DriverManager.getConnection(setup.jdbcUrl(), properties);
+        return DriverManager.getConnection(target.jdbcUrl(), properties);
     }
 
     private static boolean acquire(Connection connection, String lock, int timeoutSeconds) throws SQLException {

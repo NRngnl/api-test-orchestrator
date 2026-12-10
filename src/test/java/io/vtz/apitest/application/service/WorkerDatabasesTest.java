@@ -18,10 +18,19 @@ class WorkerDatabasesTest {
             new LogicalDatabase("billing", List.of(Path.of("billing.sql"))));
 
     private final List<String> calls = new ArrayList<>();
+    private IllegalStateException replicaFailure;
     private final WorkerDatabasePort port = new WorkerDatabasePort() {
         @Override
         public void provision(LogicalDatabase database, DatabaseNames names) {
             calls.add("provision " + database.name() + " " + names.template(database.name()) + " " + names.physical(database.name()));
+        }
+
+        @Override
+        public void awaitReplica() {
+            calls.add("await replica");
+            if (replicaFailure != null) {
+                throw replicaFailure;
+            }
         }
 
         @Override
@@ -36,12 +45,61 @@ class WorkerDatabasesTest {
     };
 
     @Test
-    void prepareProvisionsEachLogicalDatabaseFromItsTemplateInConfigOrder() {
+    void prepareProvisionsEachLogicalDatabaseFromItsTemplateInConfigOrderThenWaitsForTheReplicaOnce() {
         workerDatabases(3).prepare();
 
         assertEquals(List.of(
                 "provision orders orders_tpl orders_w3",
-                "provision billing billing_tpl billing_w3"), calls);
+                "provision billing billing_tpl billing_w3",
+                "await replica"), calls);
+    }
+
+    @Test
+    void prepareWithNothingToProvisionWaitsForNothing() {
+        new WorkerDatabases(port, new DatabaseNames(List.of(), 3), List.of()).prepare();
+
+        assertEquals(List.of(), calls);
+    }
+
+    @Test
+    void aReplicaFailureReachesTheCaller() {
+        replicaFailure = new IllegalStateException("Replication is not running on jdbc:mysql://replica:3306/");
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class, () -> workerDatabases(3).prepare());
+
+        assertEquals("Replication is not running on jdbc:mysql://replica:3306/", failure.getMessage());
+        assertEquals(List.of(
+                "provision orders orders_tpl orders_w3",
+                "provision billing billing_tpl billing_w3",
+                "await replica"), calls);
+    }
+
+    @Test
+    void aProvisioningFailureSkipsTheWait() {
+        WorkerDatabasePort failing = new WorkerDatabasePort() {
+            @Override
+            public void provision(LogicalDatabase database, DatabaseNames names) {
+                throw new IllegalStateException("Failed to create " + names.physical(database.name()));
+            }
+
+            @Override
+            public void awaitReplica() {
+                calls.add("await replica");
+            }
+
+            @Override
+            public void drop(String workerName) {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> new WorkerDatabases(
+                failing, new DatabaseNames(List.of("orders", "billing"), 3), DATABASES).prepare());
+
+        assertEquals(List.of(), calls);
     }
 
     @Test

@@ -33,7 +33,71 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
                 "provision billing billing_tpl billing_w3",
                 "karate worker=3"), calls);
         assertEquals(new DatabaseTarget("jdbc:mysql://db.example:3306/", "setup", null), targets.getFirst());
+        assertNull(replicas.getFirst());
         assertTrue(out().contains("[engine] worker 3 databases: orders_w3, billing_w3"), out());
+    }
+
+    @Test
+    void theReplicaIsWaitedForAfterTheDatabasesExistAndBeforeAnyAppStarts() throws IOException {
+        ApiTestOrchestratorCli cli = cli(WITH_REPLICA + appWithReplicaKeys(), 3);
+        cli.workerDatabasePorts = (target, replica) -> {
+            replicas.add(replica);
+            return new RecordingPort() {
+                @Override
+                public void awaitReplica() {
+                    calls.add("await replica, apps started: " + out().contains("[orders]"));
+                }
+            };
+        };
+        cli.karateRunner = karateRecorder();
+
+        int exitCode = cli.call();
+
+        assertEquals(0, exitCode);
+        assertEquals(List.of(
+                "provision orders orders_tpl orders_w3",
+                "provision billing billing_tpl billing_w3",
+                "await replica, apps started: false",
+                "karate"), calls);
+        assertEquals(new DatabaseTarget("jdbc:mysql://replica.example:3306/", "setup", null), replicas.getFirst());
+        assertTrue(out().contains("[orders] db=orders_w3"), out());
+    }
+
+    @Test
+    void aReplicaThatDoesNotCatchUpStopsTheRunBeforeAnyAppStarts() throws IOException {
+        ApiTestOrchestratorCli cli = cli(WITH_REPLICA + appWithReplicaKeys(), 3);
+        cli.workerDatabasePorts = (target, replica) -> new RecordingPort() {
+            @Override
+            public void awaitReplica() {
+                throw new IllegalStateException(
+                        "Timed out after 60 s waiting for the replica jdbc:mysql://replica.example:3306/");
+            }
+        };
+        cli.karateRunner = karateRecorder();
+
+        int exitCode = cli.call();
+
+        assertEquals(1, exitCode);
+        assertEquals(List.of("provision orders orders_tpl orders_w3", "provision billing billing_tpl billing_w3"), calls);
+        assertTrue(err().contains("[engine:error] Timed out after 60 s waiting for the replica jdbc:mysql://replica.example:3306/"), err());
+        assertFalse(out().contains("[orders]"), out());
+    }
+
+    @Test
+    void droppingWorkerDatabasesDoesNotWaitForTheReplica() throws IOException {
+        ApiTestOrchestratorCli cli = cli(WITH_REPLICA, 3);
+        cli.dropWorkerDatabases = true;
+        cli.workerDatabasePorts = (target, replica) -> new RecordingPort() {
+            @Override
+            public void awaitReplica() {
+                calls.add("await replica");
+            }
+        };
+
+        int exitCode = cli.call();
+
+        assertEquals(0, exitCode);
+        assertEquals(List.of("drop orders_w3", "drop billing_w3"), calls);
     }
 
     @Test
@@ -106,7 +170,7 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
     @Test
     void failureToCreateDatabasesStopsTheRunBeforeAnyAppStarts() throws IOException {
         ApiTestOrchestratorCli cli = cli(DATABASES + appWithReplicaKeys(), 3);
-        cli.workerDatabasePorts = target -> new RecordingPort() {
+        cli.workerDatabasePorts = (target, replica) -> new RecordingPort() {
             @Override
             public void provision(LogicalDatabase database, DatabaseNames names) {
                 throw new IllegalStateException("Failed to create " + names.physical(database.name()) + ": connection refused");
@@ -225,7 +289,7 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
 
         closed = false;
         ApiTestOrchestratorCli failing = cli(DATABASES, 3);
-        failing.workerDatabasePorts = target -> new RecordingPort() {
+        failing.workerDatabasePorts = (target, replica) -> new RecordingPort() {
             @Override
             public void provision(LogicalDatabase database, DatabaseNames names) {
                 throw new IllegalStateException("in use");
@@ -236,6 +300,9 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
         assertEquals(1, failing.call());
         assertTrue(closed);
     }
+
+    private static final String WITH_REPLICA =
+            DATABASES.replace("username: setup", "username: setup\n  replicaJdbcUrl: jdbc:mysql://replica.example:3306/");
 
     private static final String TWO_APPS_SHARING_A_KEY = """
             apps:

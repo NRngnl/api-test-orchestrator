@@ -9,6 +9,7 @@ public final class WorkerDatabaseSettings {
 
     public static class Mysql {
         public String jdbcUrl;
+        public String replicaJdbcUrl;
         public String username;
         public String password;
         public boolean replicaToPrimary = true;

@@ -39,7 +39,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 @Command(
@@ -97,7 +97,7 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
 
     Supplier<ApiProcessPort> processes = ApiProcessSupervisor::new;
 
-    Function<DatabaseTarget, WorkerDatabasePort> workerDatabasePorts = MysqlWorkerDatabases::new;
+    BiFunction<DatabaseTarget, DatabaseTarget, WorkerDatabasePort> workerDatabasePorts = MysqlWorkerDatabases::new;
 
     ShutdownPort shutdown = new JvmShutdown();
 
@@ -144,7 +144,8 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
             names = config.toDatabaseNames(worker);
             config.toChildDatabaseEnv(names, key -> null);
             workerDatabases = new WorkerDatabases(
-                    workerDatabasePorts.apply(config.toMysqlTarget()), names, config.toLogicalDatabases());
+                    workerDatabasePorts.apply(config.toMysqlTarget(), config.toMysqlReplicaTarget()), names,
+                    config.toLogicalDatabases());
         } catch (IllegalArgumentException e) {
             System.err.println("[engine:error] " + e.getMessage());
             return 1;
