@@ -16,19 +16,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
-/**
- * Runs a command to completion via {@link ProcessBuilder}, inheriting the
- * parent environment and streaming its combined stdout/stderr line-by-line as
- * parsed {@link LogEvent}s (so callers can render them exactly like the API
- * process logs). Env layering mirrors godotenv's no-overwrite {@code Load}:
- * file defaults are applied only when the parent environment lacks the key,
- * while explicit overrides always win.
- */
 public class ProcessCommandRunner implements CommandRunnerPort {
     private static final Duration OUTPUT_DRAIN_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration FORCED_STOP_TIMEOUT = Duration.ofSeconds(5);
-
-    private final JsonLogParser logParser = new JsonLogParser();
+    private static final String LINE_SEPARATOR = System.lineSeparator();
+    private static final JsonLogParser LOG_PARSER = new JsonLogParser();
 
     @Override
     public CommandResult run(ExecCommandSpec spec, Consumer<LogEvent> onLogLine) {
@@ -38,15 +30,23 @@ public class ProcessCommandRunner implements CommandRunnerPort {
             if (spec.workingDir() != null) {
                 builder.directory(spec.workingDir().toFile());
             }
-            Map<String, String> environment = builder.environment();
-            spec.envDefaults().forEach(environment::putIfAbsent);
-            environment.putAll(spec.envOverrides());
+            if (!spec.envDefaults().isEmpty() || !spec.envOverrides().isEmpty()) {
+                Map<String, String> environment = builder.environment();
+                if (!spec.envDefaults().isEmpty()) {
+                    spec.envDefaults().forEach(environment::putIfAbsent);
+                }
+                if (!spec.envOverrides().isEmpty()) {
+                    environment.putAll(spec.envOverrides());
+                }
+            }
             builder.redirectErrorStream(true);
             process = builder.start();
             process.getOutputStream().close();
-            StringBuilder captured = new StringBuilder();
+            StringBuilder captured = new StringBuilder(256);
             AtomicReference<RuntimeException> outputFailure = new AtomicReference<>();
-            try (var logSink = new AsyncSink<>("ato-command-log-consumer", onLogLine)) {
+            try (AsyncSink<LogEvent> logSink = onLogLine == null
+                    ? null
+                    : new AsyncSink<>("ato-command-log-consumer", onLogLine)) {
                 Process runningProcess = process;
                 Thread outputReader = Thread.ofVirtual()
                         .name("ato-command-output-reader")
@@ -83,7 +83,7 @@ public class ProcessCommandRunner implements CommandRunnerPort {
         }
     }
 
-    private void readOutput(
+    private static void readOutput(
             Process process,
             AsyncSink<LogEvent> logSink,
             StringBuilder captured,
@@ -92,8 +92,10 @@ public class ProcessCommandRunner implements CommandRunnerPort {
                 new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                logSink.accept(logParser.parse(line));
-                captured.append(line).append(System.lineSeparator());
+                if (logSink != null) {
+                    logSink.accept(LOG_PARSER.parse(line));
+                }
+                captured.append(line).append(LINE_SEPARATOR);
             }
         } catch (IOException e) {
             failure.compareAndSet(null, new IllegalStateException("Failed to read command output", e));

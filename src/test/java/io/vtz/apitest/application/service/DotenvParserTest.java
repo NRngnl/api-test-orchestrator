@@ -1,19 +1,26 @@
 package io.vtz.apitest.application.service;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class DotenvParserTest {
+    @TempDir
+    Path directory;
+
     @Test
     void parsesEntriesSkippingCommentsAndStrippingMatchingQuotes() throws Exception {
-        Path envFile = Files.createTempFile("dotenv", ".env");
-        Files.writeString(envFile, """
+        Path envFile = Files.writeString(directory.resolve("sample.env"), """
                 # comment line
                 ENV=mock
 
@@ -36,5 +43,24 @@ class DotenvParserTest {
         assertEquals("spaced value", values.get("SPACED_KEY"));
         assertEquals("exported-value", values.get("EXPORTED"));
         assertFalse(values.containsKey("NO_SEPARATOR_LINE"));
+    }
+
+    @Test
+    void cachesUnmodifiableResultAcrossInstancesAndInvalidatesOnModification() throws Exception {
+        Path envFile = Files.writeString(directory.resolve("cached.env"), "APP_MODE=v1\n");
+        Files.setLastModifiedTime(envFile, FileTime.from(Instant.parse("2026-01-01T00:00:00Z")));
+
+        Map<String, String> first = new DotenvParser().parse(envFile);
+        Map<String, String> second = new DotenvParser().parse(directory.resolve("./cached.env"));
+
+        assertSame(first, second);
+        assertEquals("v1", first.get("APP_MODE"));
+        assertThrows(UnsupportedOperationException.class, () -> first.put("NEW_KEY", "x"));
+
+        Files.writeString(envFile, "APP_MODE=v2\n");
+        Files.setLastModifiedTime(envFile, FileTime.from(Instant.parse("2026-01-01T00:00:01Z")));
+
+        Map<String, String> updated = new DotenvParser().parse(envFile);
+        assertEquals("v2", updated.get("APP_MODE"));
     }
 }

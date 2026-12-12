@@ -165,6 +165,17 @@ class ProcessFacadeTest {
         assertEquals(Map.of("OTHER", "x"), runner.lastSpec.envOverrides());
     }
 
+    @Test
+    void handlesEmptyEnvAndBlankEnvFileWithoutExtraDefaults() {
+        RecordingCommandRunnerPort runner = new RecordingCommandRunnerPort();
+        ProcessFacade facade = processFacade(runner);
+
+        facade.execCmd(Map.of("args", List.of("echo"), "envFile", "   ", "env", Map.of()));
+
+        assertEquals(Map.of(), runner.lastSpec.envDefaults());
+        assertEquals(Map.of(), runner.lastSpec.envOverrides());
+    }
+
     private static ProcessFacade processFacade(RecordingCommandRunnerPort runner) {
         return new ProcessFacade(runner, new DotenvParser(), new ApiLogFormatter(new FrameworkConfig.Logging()), effective -> Map.of());
     }

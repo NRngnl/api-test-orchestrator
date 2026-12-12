@@ -53,4 +53,11 @@ class AsyncSinkTest {
         assertTimeoutPreemptively(Duration.ofSeconds(1), sink::close);
         assertEquals(capacity + 1, received.size());
     }
+
+    @Test
+    void nullConsumerAcceptsAndClosesWithoutSpawningWorker() {
+        AsyncSink<String> sink = new AsyncSink<>("noop-sink", null);
+        sink.accept("ignored");
+        assertTimeoutPreemptively(Duration.ofMillis(50), sink::close);
+    }
 }

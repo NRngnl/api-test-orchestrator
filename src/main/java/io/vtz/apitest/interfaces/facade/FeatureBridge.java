@@ -90,12 +90,37 @@ public class FeatureBridge {
         return database(databaseName).insertSafe(table, row, ignoreKeys);
     }
 
+    public List<Map<String, Object>> insertRows(String table, List<Map<String, Object>> rows) {
+        return database().insertRows(table, rows);
+    }
+
+    public List<Map<String, Object>> insertRows(String table, List<Map<String, Object>> rows, List<String> ignoreKeys) {
+        return database().insertRows(table, rows, ignoreKeys);
+    }
+
+    public List<Map<String, Object>> insertRows(String databaseName, String table, List<Map<String, Object>> rows) {
+        return database(databaseName).insertRows(table, rows);
+    }
+
+    public List<Map<String, Object>> insertRows(
+            String databaseName, String table, List<Map<String, Object>> rows, List<String> ignoreKeys) {
+        return database(databaseName).insertRows(table, rows, ignoreKeys);
+    }
+
     public void truncateTable(String table) {
         database().truncateTable(table);
     }
 
     public void truncateTable(String databaseName, String table) {
         database(databaseName).truncateTable(table);
+    }
+
+    public void truncateTables(List<String> tables) {
+        database().truncateTables(tables);
+    }
+
+    public void truncateTables(String databaseName, List<String> tables) {
+        database(databaseName).truncateTables(tables);
     }
 
     public Date sqlDate(int year, int month, int day) {

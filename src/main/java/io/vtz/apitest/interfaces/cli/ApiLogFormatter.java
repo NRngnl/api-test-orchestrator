@@ -22,6 +22,10 @@ public final class ApiLogFormatter {
     private static final String ROWS_HIGHLIGHT = "rowsAffected";
     private static final String STATUS_OK_HIGHLIGHT = "statusOk";
     private static final String STATUS_ERROR_HIGHLIGHT = "statusError";
+    private static final String SQL_KEY_TOKEN = "\"sql\":";
+    private static final String ROWS_KEY_TOKEN = "\"rows_affected\":";
+    private static final String STATUS_KEY_TOKEN = "\"status\":";
+    private static final String MIN_LONG_TEXT = Long.toString(Long.MIN_VALUE);
     private static final int STATUS_ERROR_THRESHOLD = 400;
 
     private static final Map<String, String> ANSI_COLORS = Map.ofEntries(
@@ -75,13 +79,15 @@ public final class ApiLogFormatter {
 
     private String format(String prefix, LogEvent event) {
         String body = sanitize(event == null || event.raw() == null ? "" : event.raw());
+        if (!colors || event == null || !event.structured()) {
+            return prefix.isEmpty() ? body : prefix + body;
+        }
         LogType type = LogType.classify(event);
         String base = baseColor(event, type);
         if (base == null) {
-            return prefix + body;
+            return prefix.isEmpty() ? body : prefix + body;
         }
-        String highlighted = highlight(body, type, event, base);
-        return base + prefix + highlighted + RESET;
+        return formatColored(prefix, body, type, event, base);
     }
 
     private static String sanitize(String text) {
@@ -99,9 +105,6 @@ public final class ApiLogFormatter {
     }
 
     private String baseColor(LogEvent event, LogType type) {
-        if (!colors || event == null || !event.structured()) {
-            return null;
-        }
         String style = type == null ? null : typeBaseColors.get(type);
         if (style != null) {
             return style;
@@ -109,37 +112,211 @@ public final class ApiLogFormatter {
         return event.level() == null ? null : levelBaseColors.get(event.level());
     }
 
-    private String highlight(String body, LogType type, LogEvent event, String base) {
+    private String formatColored(String prefix, String body, LogType type, LogEvent event, String base) {
         return switch (type) {
-            case API_SQL -> highlightRows(highlightSql(body, event, base), event, base);
-            case API_REQUEST -> highlightStatus(body, event, base);
-            default -> body;
+            case API_SQL -> formatSql(prefix, body, event, base);
+            case API_REQUEST -> formatRequest(prefix, body, event, base);
+            default -> formatPlainColored(prefix, body, base);
         };
     }
 
-    private String highlightSql(String body, LogEvent event, String base) {
-        String sql = event.sql();
+    private static String formatPlainColored(String prefix, String body, String base) {
+        return base + prefix + body + RESET;
+    }
+
+    private String formatSql(String prefix, String body, LogEvent event, String base) {
+        long sqlSpan = findSqlSpan(body, event.sql());
+        long rowsSpan = findRowsSpan(body, event.rowsAffected());
+        if (sqlSpan < 0 && rowsSpan < 0) {
+            return formatPlainColored(prefix, body, base);
+        }
+        if (sqlSpan >= 0 && rowsSpan < 0) {
+            return formatOneSpan(prefix, body, base, spanStart(sqlSpan), spanEnd(sqlSpan), sqlHighlightColor);
+        }
+        if (rowsSpan >= 0 && sqlSpan < 0) {
+            return formatOneSpan(prefix, body, base, spanStart(rowsSpan), spanEnd(rowsSpan), rowsHighlightColor);
+        }
+        int sqlStart = spanStart(sqlSpan);
+        int sqlEnd = spanEnd(sqlSpan);
+        int rowsStart = spanStart(rowsSpan);
+        int rowsEnd = spanEnd(rowsSpan);
+        if (rowsStart >= sqlStart && rowsStart < sqlEnd) {
+            long afterSqlRows = findNumberSpan(body, ROWS_KEY_TOKEN, event.rowsAffected(), sqlEnd);
+            if (afterSqlRows < 0) {
+                return formatOneSpan(prefix, body, base, sqlStart, sqlEnd, sqlHighlightColor);
+            }
+            rowsStart = spanStart(afterSqlRows);
+            rowsEnd = spanEnd(afterSqlRows);
+        }
+        if (sqlStart < rowsStart) {
+            return formatTwoSpans(prefix, body, base, sqlStart, sqlEnd, sqlHighlightColor, rowsStart, rowsEnd, rowsHighlightColor);
+        }
+        return formatTwoSpans(prefix, body, base, rowsStart, rowsEnd, rowsHighlightColor, sqlStart, sqlEnd, sqlHighlightColor);
+    }
+
+    private String formatRequest(String prefix, String body, LogEvent event, String base) {
+        Integer status = event.status();
+        if (status == null) {
+            return formatPlainColored(prefix, body, base);
+        }
+        String color = status >= STATUS_ERROR_THRESHOLD ? statusErrorHighlightColor : statusOkHighlightColor;
+        if (color == null) {
+            return formatPlainColored(prefix, body, base);
+        }
+        long span = findNumberSpan(body, STATUS_KEY_TOKEN, status.longValue(), 0);
+        if (span < 0) {
+            return formatPlainColored(prefix, body, base);
+        }
+        return formatOneSpan(prefix, body, base, spanStart(span), spanEnd(span), color);
+    }
+
+    private static String formatOneSpan(
+            String prefix,
+            String body,
+            String base,
+            int start,
+            int end,
+            String color) {
+        return base + prefix + body.substring(0, start)
+                + color + body.substring(start, end) + RESET + base
+                + body.substring(end) + RESET;
+    }
+
+    private static String formatTwoSpans(
+            String prefix,
+            String body,
+            String base,
+            int firstStart,
+            int firstEnd,
+            String firstColor,
+            int secondStart,
+            int secondEnd,
+            String secondColor) {
+        return base + prefix + body.substring(0, firstStart)
+                + firstColor + body.substring(firstStart, firstEnd) + RESET + base
+                + body.substring(firstEnd, secondStart)
+                + secondColor + body.substring(secondStart, secondEnd) + RESET + base
+                + body.substring(secondEnd) + RESET;
+    }
+
+    private long findSqlSpan(String body, String sql) {
         if (sql == null || sql.isBlank() || sqlHighlightColor == null) {
-            return body;
+            return -1L;
+        }
+        if (!needsJsonEscape(sql)) {
+            int sqlLen = sql.length();
+            int from = 0;
+            while (true) {
+                int keyIndex = body.indexOf(SQL_KEY_TOKEN, from);
+                if (keyIndex < 0) {
+                    return -1L;
+                }
+                int quoteStart = keyIndex + SQL_KEY_TOKEN.length();
+                int valueStart = quoteStart + 1;
+                int quoteEnd = valueStart + sqlLen;
+                if (quoteEnd < body.length()
+                        && body.charAt(quoteStart) == '"'
+                        && body.charAt(quoteEnd) == '"'
+                        && body.regionMatches(valueStart, sql, 0, sqlLen)) {
+                    return packSpan(valueStart, quoteEnd);
+                }
+                from = keyIndex + 1;
+            }
         }
         String encoded = encodeJsonString(sql);
         if (encoded == null) {
-            return body;
+            return -1L;
         }
-        String keyToken = "\"sql\":";
-        int keyIndex = body.indexOf(keyToken + encoded);
+        int encodedLen = encoded.length();
+        int from = 0;
+        while (true) {
+            int keyIndex = body.indexOf(SQL_KEY_TOKEN, from);
+            if (keyIndex < 0) {
+                return -1L;
+            }
+            int valueOffset = keyIndex + SQL_KEY_TOKEN.length();
+            if (body.startsWith(encoded, valueOffset)) {
+                return packSpan(valueOffset + 1, valueOffset + encodedLen - 1);
+            }
+            from = keyIndex + 1;
+        }
+    }
+
+    private long findRowsSpan(String body, Long rows) {
+        if (rows == null || rowsHighlightColor == null) {
+            return -1L;
+        }
+        return findNumberSpan(body, ROWS_KEY_TOKEN, rows.longValue(), 0);
+    }
+
+    private static long findNumberSpan(String body, String keyToken, long value, int fromIndex) {
+        int keyIndex = body.indexOf(keyToken, fromIndex);
         if (keyIndex < 0) {
-            return body;
+            return -1L;
         }
-        int valueStart = keyIndex + keyToken.length() + 1;
-        int valueLength = encoded.length() - 2;
-        return wrap(body, valueStart, valueLength, sqlHighlightColor, base);
+        int valueStart = keyIndex + keyToken.length();
+        int bodyLen = body.length();
+        while (valueStart < bodyLen && Character.isWhitespace(body.charAt(valueStart))) {
+            valueStart++;
+        }
+        int valueEnd = matchLongAt(body, valueStart, value);
+        return valueEnd < 0 ? -1L : packSpan(valueStart, valueEnd);
+    }
+
+    private static int matchLongAt(String body, int offset, long value) {
+        if (value == Long.MIN_VALUE) {
+            return body.startsWith(MIN_LONG_TEXT, offset) ? offset + MIN_LONG_TEXT.length() : -1;
+        }
+        int pos = offset;
+        int bodyLen = body.length();
+        if (value < 0) {
+            if (pos >= bodyLen || body.charAt(pos) != '-') {
+                return -1;
+            }
+            pos++;
+            value = -value;
+        }
+        int digits = decimalLength(value);
+        int end = pos + digits;
+        if (end > bodyLen) {
+            return -1;
+        }
+        long remaining = value;
+        for (int i = end - 1; i >= pos; i--) {
+            if (body.charAt(i) != (char) ('0' + (remaining % 10))) {
+                return -1;
+            }
+            remaining /= 10;
+        }
+        return end;
+    }
+
+    private static int decimalLength(long positiveValue) {
+        if (positiveValue < 10L) {
+            return 1;
+        }
+        int len = 1;
+        long threshold = 10L;
+        while (len < 19 && positiveValue >= threshold) {
+            len++;
+            threshold *= 10L;
+        }
+        return positiveValue >= threshold ? 19 : len;
+    }
+
+    private static long packSpan(int start, int end) {
+        return (((long) start) << 32) | (end & 0xFFFFFFFFL);
+    }
+
+    private static int spanStart(long packed) {
+        return (int) (packed >>> 32);
+    }
+
+    private static int spanEnd(long packed) {
+        return (int) packed;
     }
 
     private static String encodeJsonString(String value) {
-        if (!needsJsonEscape(value)) {
-            return "\"" + value + "\"";
-        }
         try {
             return MAPPER.writeValueAsString(value);
         } catch (JsonProcessingException e) {
@@ -157,55 +334,18 @@ public final class ApiLogFormatter {
         return false;
     }
 
-    private String highlightRows(String body, LogEvent event, String base) {
-        Long rows = event.rowsAffected();
-        if (rows == null || rowsHighlightColor == null) {
-            return body;
-        }
-        return highlightNumber(body, "rows_affected", Long.toString(rows), rowsHighlightColor, base);
-    }
-
-    private String highlightStatus(String body, LogEvent event, String base) {
-        Integer status = event.status();
-        if (status == null) {
-            return body;
-        }
-        String color = status >= STATUS_ERROR_THRESHOLD ? statusErrorHighlightColor : statusOkHighlightColor;
-        if (color == null) {
-            return body;
-        }
-        return highlightNumber(body, "status", Integer.toString(status), color, base);
-    }
-
-    private static String highlightNumber(String body, String key, String value, String color, String base) {
-        String keyToken = "\"" + key + "\":";
-        int keyIndex = body.indexOf(keyToken);
-        if (keyIndex < 0) {
-            return body;
-        }
-        int valueStart = keyIndex + keyToken.length();
-        while (valueStart < body.length() && Character.isWhitespace(body.charAt(valueStart))) {
-            valueStart++;
-        }
-        if (!body.startsWith(value, valueStart)) {
-            return body;
-        }
-        return wrap(body, valueStart, value.length(), color, base);
-    }
-
-    private static String wrap(String body, int start, int length, String color, String base) {
-        int end = start + length;
-        return body.substring(0, start)
-                + color + body.substring(start, end) + RESET + base
-                + body.substring(end);
-    }
-
     private static Map<LogType, String> resolveTypeColors(Map<String, String> configuredTypes) {
         Map<LogType, String> resolved = new EnumMap<>(LogType.class);
+        if (configuredTypes == null || configuredTypes.isEmpty()) {
+            return resolved;
+        }
         for (LogType type : LogType.values()) {
-            String configured = configuredValue(configuredTypes, type.name());
+            String configured = configuredTypes.get(typeKey(type));
             if (configured == null) {
-                configured = configuredValue(configuredTypes, typeKey(type));
+                configured = configuredTypes.get(type.name());
+            }
+            if (configured == null) {
+                configured = normalizedLookup(configuredTypes, type.name());
             }
             String style = toAnsiStyle(configured);
             if (style != null) {
@@ -217,10 +357,16 @@ public final class ApiLogFormatter {
 
     private static Map<LogLevel, String> resolveLevelColors(Map<String, String> configuredLevels) {
         Map<LogLevel, String> resolved = new EnumMap<>(LogLevel.class);
+        if (configuredLevels == null || configuredLevels.isEmpty()) {
+            return resolved;
+        }
         for (LogLevel level : LogLevel.values()) {
-            String configured = configuredValue(configuredLevels, level.name());
+            String configured = configuredLevels.get(level.name());
             if (configured == null) {
-                configured = configuredValue(configuredLevels, level.name().toLowerCase(Locale.ROOT));
+                configured = configuredLevels.get(level.name().toLowerCase(Locale.ROOT));
+            }
+            if (configured == null) {
+                configured = normalizedLookup(configuredLevels, level.name());
             }
             String style = toAnsiStyle(configured);
             if (style != null) {
@@ -231,71 +377,111 @@ public final class ApiLogFormatter {
     }
 
     private static String resolveStyle(Map<String, String> values, String key) {
-        return toAnsiStyle(configuredValue(values, key));
+        if (values == null || key == null || values.isEmpty()) {
+            return null;
+        }
+        String configured = values.get(key);
+        if (configured == null) {
+            configured = normalizedLookup(values, key);
+        }
+        return toAnsiStyle(configured);
     }
 
     private static String toAnsiStyle(String configured) {
         if (configured == null || configured.isBlank()) {
             return null;
         }
-        String key = configured.trim()
-                .replace('-', '_')
-                .replace(' ', '_')
-                .toUpperCase(Locale.ROOT);
-        String directColor = ANSI_COLORS.get(key);
-        if (directColor != null) {
-            return directColor;
+        String trimmed = configured.trim();
+        String direct = ANSI_COLORS.get(toUpperSnake(trimmed));
+        if (direct != null) {
+            return direct;
         }
         StringBuilder style = new StringBuilder();
         boolean hasColor = false;
-        for (String token : configured.trim().split("[,\\s]+")) {
-            if (token.isBlank()) {
-                continue;
+        int len = trimmed.length();
+        int i = 0;
+        while (i < len) {
+            while (i < len && isSeparator(trimmed.charAt(i))) {
+                i++;
             }
-            String normalized = token.trim().replace('-', '_').toUpperCase(Locale.ROOT);
-            if ("BOLD".equals(normalized)) {
-                style.append(BOLD);
-                continue;
+            int start = i;
+            while (i < len && !isSeparator(trimmed.charAt(i))) {
+                i++;
             }
-            if ("DIM".equals(normalized) || "DIMMED".equals(normalized)) {
-                style.append(DIMMED);
-                continue;
-            }
-            String color = ANSI_COLORS.get(normalized);
-            if (color != null) {
-                style.append(color);
-                hasColor = true;
+            if (start < i) {
+                String normalized = toUpperSnake(trimmed, start, i);
+                if ("BOLD".equals(normalized)) {
+                    style.append(BOLD);
+                } else if ("DIM".equals(normalized) || "DIMMED".equals(normalized)) {
+                    style.append(DIMMED);
+                } else {
+                    String color = ANSI_COLORS.get(normalized);
+                    if (color != null) {
+                        style.append(color);
+                        hasColor = true;
+                    }
+                }
             }
         }
         return hasColor ? style.toString() : null;
     }
 
-    private static String configuredValue(Map<String, String> values, String key) {
-        if (values == null || key == null) {
-            return null;
+    private static boolean isSeparator(char c) {
+        return c == ',' || Character.isWhitespace(c);
+    }
+
+    private static String toUpperSnake(String text) {
+        return toUpperSnake(text, 0, text.length());
+    }
+
+    private static String toUpperSnake(String text, int start, int end) {
+        StringBuilder sb = new StringBuilder(end - start);
+        for (int i = start; i < end; i++) {
+            char c = text.charAt(i);
+            if (c == '-' || c == ' ') {
+                sb.append('_');
+            } else if (c >= 'a' && c <= 'z') {
+                sb.append((char) (c - ('a' - 'A')));
+            } else {
+                sb.append(c);
+            }
         }
-        String configured = values.get(key);
-        if (configured != null) {
-            return configured;
-        }
+        return sb.toString();
+    }
+
+    private static String normalizedLookup(Map<String, String> values, String key) {
         String normalizedKey = normalizeKey(key);
-        return values.entrySet().stream()
-                .filter(entry -> normalizeKey(entry.getKey()).equals(normalizedKey))
-                .map(Map.Entry::getValue)
-                .findFirst()
-                .orElse(null);
+        for (Map.Entry<String, String> entry : values.entrySet()) {
+            if (normalizeKey(entry.getKey()).equals(normalizedKey)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     private static String typeKey(LogType type) {
-        String[] words = type.name().toLowerCase(Locale.ROOT).split("_");
-        StringBuilder key = new StringBuilder(words[0]);
-        for (int i = 1; i < words.length; i++) {
-            key.append(words[i].substring(0, 1).toUpperCase(Locale.ROOT)).append(words[i].substring(1));
-        }
-        return key.toString();
+        return switch (type) {
+            case API_ERROR -> "apiError";
+            case API_SQL -> "apiSql";
+            case API_BODY_DUMP -> "apiBodyDump";
+            case API_REQUEST -> "apiRequest";
+            case API_GENERAL -> "apiGeneral";
+        };
     }
 
     private static String normalizeKey(String key) {
-        return key == null ? "" : key.replaceAll("[^A-Za-z0-9]", "").toLowerCase(Locale.ROOT);
+        if (key == null || key.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(key.length());
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                sb.append((char) (c + ('a' - 'A')));
+            } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 }

@@ -2,16 +2,24 @@ package io.vtz.apitest.infrastructure.config;
 
 import io.vtz.apitest.domain.mock.StopMode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FrameworkConfigLoaderTest {
+    @TempDir
+    Path tempDir;
+
     @Test
     void substitutesVariablesBeforeParsingConfig() throws Exception {
         Path configPath = Files.createTempFile("api-test-orchestrator", ".yml");
@@ -100,5 +108,104 @@ class FrameworkConfigLoaderTest {
 
         assertFalse(new FrameworkConfig().toMockKeepAlive());
         assertTrue(new FrameworkConfigLoader(Map.of()).load(configPath).toMockKeepAlive());
+    }
+
+    @Test
+    void returnsIsolatedDefensiveCopiesAcrossRepeatedLoads() throws Exception {
+        Path configPath = Files.writeString(tempDir.resolve("cached.yml"), """
+                karate:
+                  threads: 3
+                  systemProperties:
+                    mode: test
+                database:
+                  defaults:
+                    tenant_id: 7
+                  tableDefaults:
+                    orders:
+                      status: OPEN
+                logging:
+                  includePatterns: ["orders"]
+                """);
+
+        FrameworkConfig first = new FrameworkConfigLoader(Map.of()).load(configPath);
+        first.karate.threads = 99;
+        first.karate.systemProperties.put("mode", "mutated");
+        first.database.defaults.put("tenant_id", 999);
+        first.database.tableDefaults.get("orders").put("status", "CLOSED");
+        first.logging.includePatterns.add("mutated");
+
+        FrameworkConfig second = new FrameworkConfigLoader(Map.of()).load(configPath);
+
+        assertNotSame(first, second);
+        assertEquals(3, second.karate.threads);
+        assertEquals("test", second.karate.systemProperties.get("mode"));
+        assertEquals(7, second.database.defaults.get("tenant_id"));
+        assertEquals("OPEN", second.database.tableDefaults.get("orders").get("status"));
+        assertEquals(List.of("orders"), second.logging.includePatterns);
+    }
+
+    @Test
+    void invalidatesCacheWhenFileContentOrVariablesChange() throws Exception {
+        Path configPath = Files.writeString(tempDir.resolve("dynamic.yml"), """
+                karate:
+                  threads: 2
+                database:
+                  username: "${LOADER_TEST_USER}"
+                """);
+
+        FrameworkConfig first = new FrameworkConfigLoader(Map.of("LOADER_TEST_USER", "alice")).load(configPath);
+        FrameworkConfig second = new FrameworkConfigLoader(Map.of("LOADER_TEST_USER", "bob")).load(configPath);
+        assertEquals("alice", first.database.username);
+        assertEquals("bob", second.database.username);
+
+        String propKey = "ATO_LOADER_SYSPROP_TEST";
+        Path sysPropConfig = Files.writeString(tempDir.resolve("sysprop.yml"), """
+                database:
+                  username: "${ATO_LOADER_SYSPROP_TEST}"
+                """);
+        try {
+            System.setProperty(propKey, "first-prop");
+            assertEquals("first-prop", new FrameworkConfigLoader().load(sysPropConfig).database.username);
+            System.setProperty(propKey, "second-prop");
+            assertEquals("second-prop", new FrameworkConfigLoader().load(sysPropConfig).database.username);
+        } finally {
+            System.clearProperty(propKey);
+        }
+
+        Files.writeString(configPath, """
+                karate:
+                  threads: 8
+                database:
+                  username: "${LOADER_TEST_USER}"
+                """);
+        Files.setLastModifiedTime(configPath, FileTime.from(Instant.now().plusSeconds(5)));
+
+        FrameworkConfig reloaded = new FrameworkConfigLoader(Map.of("LOADER_TEST_USER", "alice")).load(configPath);
+        assertEquals(8, reloaded.karate.threads);
+        assertEquals("alice", reloaded.database.username);
+    }
+
+    @Test
+    void loadsAndCachesJsonAndTomlConfigsWithDefensiveCopies() throws Exception {
+        Path jsonPath = Files.writeString(tempDir.resolve("config.json"), """
+                {
+                  "karate": { "threads": 5, "tags": ["@smoke"] }
+                }
+                """);
+        Path tomlPath = Files.writeString(tempDir.resolve("config.toml"), """
+                [karate]
+                threads = 6
+                """);
+
+        FrameworkConfig jsonFirst = new FrameworkConfigLoader(Map.of()).load(jsonPath);
+        jsonFirst.karate.tags.add("@mutated");
+        FrameworkConfig jsonSecond = new FrameworkConfigLoader(Map.of()).load(jsonPath);
+        assertEquals(5, jsonSecond.karate.threads);
+        assertEquals(List.of("@smoke"), jsonSecond.karate.tags);
+
+        FrameworkConfig tomlFirst = new FrameworkConfigLoader(Map.of()).load(tomlPath);
+        tomlFirst.karate.threads = 1;
+        FrameworkConfig tomlSecond = new FrameworkConfigLoader(Map.of()).load(tomlPath);
+        assertEquals(6, tomlSecond.karate.threads);
     }
 }

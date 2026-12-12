@@ -6,7 +6,9 @@ import io.vtz.apitest.domain.process.ApiProcessSpec;
 import io.vtz.apitest.infrastructure.log.JsonLogParser;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -20,7 +22,8 @@ public class ApiProcessSupervisor implements ApiProcessPort {
     private static final Duration FORCED_STOP_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration OUTPUT_DRAIN_TIMEOUT = Duration.ofSeconds(2);
 
-    private final JsonLogParser logParser = new JsonLogParser();
+    private static final JsonLogParser LOG_PARSER = new JsonLogParser();
+
     private final ReentrantLock lock = new ReentrantLock();
     private Process process;
     private ProcessTree tree;
@@ -49,10 +52,12 @@ public class ApiProcessSupervisor implements ApiProcessPort {
                 if (spec.workingDir() != null) {
                     builder.directory(spec.workingDir().toFile());
                 }
-                builder.environment().putAll(spec.environment());
+                if (!spec.environment().isEmpty()) {
+                    builder.environment().putAll(spec.environment());
+                }
                 started = builder.start();
-                startedStdoutSink = new AsyncSink<>("ato-api-stdout-log-consumer", stdout);
-                startedStderrSink = new AsyncSink<>("ato-api-stderr-log-consumer", stderr);
+                startedStdoutSink = stdout == null ? null : new AsyncSink<>("ato-api-stdout-log-consumer", stdout);
+                startedStderrSink = stderr == null ? null : new AsyncSink<>("ato-api-stderr-log-consumer", stderr);
                 process = started;
                 tree = new ProcessTree(started);
                 stdoutSink = startedStdoutSink;
@@ -167,10 +172,14 @@ public class ApiProcessSupervisor implements ApiProcessPort {
     }
 
     private void readStdout(Process runningProcess, AsyncSink<LogEvent> sink) {
+        if (sink == null) {
+            drainUnconsumed(runningProcess.getInputStream());
+            return;
+        }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(runningProcess.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                sink.accept(logParser.parse(line));
+                sink.accept(LOG_PARSER.parse(line));
             }
         } catch (Exception ignored) {
         } finally {
@@ -179,6 +188,10 @@ public class ApiProcessSupervisor implements ApiProcessPort {
     }
 
     private void readStderr(Process runningProcess, AsyncSink<String> sink) {
+        if (sink == null) {
+            drainUnconsumed(runningProcess.getErrorStream());
+            return;
+        }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(runningProcess.getErrorStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -187,6 +200,13 @@ public class ApiProcessSupervisor implements ApiProcessPort {
         } catch (Exception ignored) {
         } finally {
             sink.close();
+        }
+    }
+
+    private static void drainUnconsumed(InputStream stream) {
+        try (stream) {
+            stream.transferTo(OutputStream.nullOutputStream());
+        } catch (Exception ignored) {
         }
     }
 

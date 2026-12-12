@@ -5,7 +5,10 @@ import io.vtz.apitest.domain.test.TestRunResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -64,5 +67,40 @@ class KarateCoreRunnerTest {
             assertEquals(List.of(), backups);
         }
         assertTrue(Files.exists(reports.resolve("marker.txt")));
+    }
+
+    @Test
+    void suppressesKarateConsoleSummaryWhenConsoleLevelIsOff() throws IOException {
+        Path feature = Files.writeString(directory.resolve("quiet.feature"), """
+                Feature: quiet run
+
+                  Scenario: passes
+                    * assert 2 + 2 == 4
+                """);
+        TestRunRequest request = new TestRunRequest(
+                List.of(feature.toString()),
+                List.of(),
+                directory,
+                directory,
+                directory.resolve("quiet-reports"),
+                1,
+                false,
+                false,
+                false,
+                false,
+                "off",
+                Map.of());
+
+        PrintStream previousOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            TestRunResult result = new KarateCoreRunner().run(request);
+            assertTrue(result.passed());
+            assertEquals(1, result.scenarioCount());
+        } finally {
+            System.setOut(previousOut);
+        }
+        assertFalse(captured.toString(StandardCharsets.UTF_8).contains("Karate 2."));
     }
 }

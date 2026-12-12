@@ -47,6 +47,20 @@ if [ -n "${JAVA_OPTS:-}" ]; then
   read -r -a java_opts <<< "${JAVA_OPTS}"
 fi
 
+has_compact_headers=false
+for opt in "${java_opts[@]+"${java_opts[@]}"}"; do
+  case "$opt" in
+    -XX:+UseCompactObjectHeaders | -XX:-UseCompactObjectHeaders)
+      has_compact_headers=true
+      break
+      ;;
+  esac
+done
+
+if [ "$has_compact_headers" = false ]; then
+  java_opts=(-XX:+UseCompactObjectHeaders "${java_opts[@]+"${java_opts[@]}"}")
+fi
+
 exec java "${java_opts[@]+"${java_opts[@]}"}" \
   -cp "${ATO_CLASSPATH:-/app/api-test-orchestrator.jar:/app/lib/*:/mocks:/shareutils:/app}" \
   io.vtz.apitest.interfaces.cli.ApiTestOrchestratorCli "$@"

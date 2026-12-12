@@ -91,4 +91,19 @@ class ProcessCommandRunnerTest {
 
         assertTrue(error.getMessage().contains("Command timed out after"));
     }
+
+    @Test
+    void runsCommandWithNullLogConsumerAndCapturesCombinedOutput() {
+        ExecCommandSpec spec = new ExecCommandSpec(
+                List.of("sh", "-c", "echo out-only; echo err-only 1>&2; exit 2"),
+                null,
+                Map.of(),
+                Map.of());
+
+        CommandResult result = new ProcessCommandRunner().run(spec, null);
+
+        assertEquals(2, result.exitCode());
+        assertTrue(result.output().contains("out-only"));
+        assertTrue(result.output().contains("err-only"));
+    }
 }

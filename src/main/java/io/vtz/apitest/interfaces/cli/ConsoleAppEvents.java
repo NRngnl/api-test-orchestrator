@@ -15,6 +15,8 @@ final class ConsoleAppEvents implements AppEventsPort {
     private final ApiLogFormatter formatter;
     private final boolean failedOnly;
     private final Map<String, RequestLogCorrelator> correlators = new ConcurrentHashMap<>();
+    private final Map<String, String> stdoutPrefixes = new ConcurrentHashMap<>();
+    private final Map<String, String> stderrPrefixes = new ConcurrentHashMap<>();
 
     ConsoleAppEvents(LogFilterRule filterRule, ApiLogFormatter formatter, boolean failedOnly) {
         this.filterRule = filterRule;
@@ -24,7 +26,7 @@ final class ConsoleAppEvents implements AppEventsPort {
 
     @Override
     public void starting(AppSpec app) {
-        System.out.println("[" + app.name() + "] starting: " + String.join(" ", app.command()));
+        System.out.println(stdoutPrefix(app.name()) + "starting: " + String.join(" ", app.command()));
     }
 
     @Override
@@ -36,24 +38,34 @@ final class ConsoleAppEvents implements AppEventsPort {
     public void stdout(String app, LogEvent event) {
         if (failedOnly) {
             correlator(app).accept(event);
-        } else if (filterRule.includes(event)) {
-            System.out.println(formatter.line("[" + app + "] ", event));
+        } else if (filterRule == null || filterRule.includes(event)) {
+            System.out.println(formatter.line(stdoutPrefix(app), event));
         }
     }
 
     @Override
     public void stderr(String app, String line) {
         if (!failedOnly) {
-            System.err.println("[" + app + ":stderr] " + line);
+            System.err.println(stderrPrefix(app).concat(line == null ? "null" : line));
         }
     }
 
     void printLatestRequestLogs(List<AppSpec> apps) {
         for (AppSpec app : apps) {
-            System.out.println("[" + app.name() + "] latest request logs:");
+            System.out.println(stdoutPrefix(app.name()) + "latest request logs:");
             correlator(app.name()).lastRequestLogs()
                     .forEach(event -> System.out.println(formatter.indentedApiLine(event)));
         }
+    }
+
+    private String stdoutPrefix(String app) {
+        String cached = stdoutPrefixes.get(app);
+        return cached != null ? cached : stdoutPrefixes.computeIfAbsent(app, name -> "[" + name + "] ");
+    }
+
+    private String stderrPrefix(String app) {
+        String cached = stderrPrefixes.get(app);
+        return cached != null ? cached : stderrPrefixes.computeIfAbsent(app, name -> "[" + name + ":stderr] ");
     }
 
     private RequestLogCorrelator correlator(String app) {

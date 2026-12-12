@@ -6,6 +6,7 @@ import io.vtz.apitest.application.service.IdentifierFactory;
 import io.vtz.apitest.domain.db.FixturePolicy;
 import io.vtz.apitest.domain.db.InsertResult;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,28 @@ public class DatabaseFacade implements AutoCloseable {
         return rowWithGeneratedKeys(database.insertSafe(table, prepared, List.of()));
     }
 
+    public List<Map<String, Object>> insertRows(String table, List<Map<String, Object>> rows) {
+        return insertRows(table, rows, List.of());
+    }
+
+    public List<Map<String, Object>> insertRows(String table, List<Map<String, Object>> rows, List<String> ignoreKeys) {
+        if (rows == null || rows.isEmpty()) {
+            database.insertRows(table, List.of());
+            return List.of();
+        }
+        int size = rows.size();
+        List<Map<String, Object>> prepared = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            prepared.add(fixtureRowPreparer.prepare(table, rows.get(i), ignoreKeys));
+        }
+        List<InsertResult> inserted = database.insertRows(table, prepared);
+        List<Map<String, Object>> results = new ArrayList<>(inserted.size());
+        for (int i = 0, count = inserted.size(); i < count; i++) {
+            results.add(rowWithGeneratedKeys(inserted.get(i)));
+        }
+        return results;
+    }
+
     public int execute(String sql) {
         return database.execute(sql, List.of());
     }
@@ -50,6 +73,10 @@ public class DatabaseFacade implements AutoCloseable {
 
     public void truncateTable(String table) {
         database.truncateTable(table);
+    }
+
+    public void truncateTables(List<String> tables) {
+        database.truncateTables(tables);
     }
 
     @Override

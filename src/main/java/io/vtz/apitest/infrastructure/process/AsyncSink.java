@@ -1,6 +1,8 @@
 package io.vtz.apitest.infrastructure.process;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -11,49 +13,64 @@ import java.util.function.Consumer;
 final class AsyncSink<T> implements AutoCloseable {
     private static final Duration DRAIN_TIMEOUT = Duration.ofSeconds(2);
     private static final int QUEUE_CAPACITY = 8_192;
+    private static final int DRAIN_BATCH_SIZE = 256;
     private static final Object POISON = new Object();
 
     private final Consumer<T> consumer;
-    private final BlockingQueue<Object> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private final CountDownLatch drained = new CountDownLatch(1);
+    private final BlockingQueue<Object> queue;
+    private final AtomicBoolean closed;
+    private final CountDownLatch drained;
     private final Thread worker;
 
     AsyncSink(String name, Consumer<T> consumer) {
         this.consumer = consumer;
-        this.worker = consumer == null
-                ? null
-                : Thread.ofVirtual().name(name).start(this::drain);
         if (consumer == null) {
-            drained.countDown();
+            this.queue = null;
+            this.closed = null;
+            this.drained = null;
+            this.worker = null;
+        } else {
+            this.queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+            this.closed = new AtomicBoolean();
+            this.drained = new CountDownLatch(1);
+            this.worker = Thread.ofVirtual().name(name).start(this::drain);
         }
     }
 
     void accept(T item) {
-        if (consumer != null && item != null && !closed.get()) {
+        if (queue != null && item != null && !closed.get()) {
             queue.offer(item);
         }
     }
 
     private void drain() {
+        List<Object> batch = new ArrayList<>(64);
         try {
             while (!closed.get() || !queue.isEmpty()) {
-                Object item = queue.take();
-                if (item == POISON) {
-                    if (queue.isEmpty()) {
-                        break;
+                Object first = queue.take();
+                if (first != POISON) {
+                    deliver(first);
+                }
+                int count = queue.drainTo(batch, DRAIN_BATCH_SIZE);
+                for (int i = 0; i < count; i++) {
+                    Object item = batch.get(i);
+                    if (item != POISON) {
+                        deliver(item);
                     }
-                    continue;
                 }
-                try {
-                    consumer.accept(cast(item));
-                } catch (RuntimeException ignored) {
-                }
+                batch.clear();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
             drained.countDown();
+        }
+    }
+
+    private void deliver(Object item) {
+        try {
+            consumer.accept(cast(item));
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -64,7 +81,7 @@ final class AsyncSink<T> implements AutoCloseable {
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true) || worker == null) {
+        if (worker == null || !closed.compareAndSet(false, true)) {
             return;
         }
         queue.offer(POISON);

@@ -18,16 +18,6 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
-/**
- * JavaScript-facing exec helper. Accepts an options map {@code {args, envFile,
- * env, logPrefix, timeoutSeconds}}: {@code args} is the command line, the optional
- * {@code envFile} is a dotenv file whose entries become defaults (parent env
- * wins), the optional {@code env} map is applied as overrides (always win), and
- * the optional {@code logPrefix} (default {@code "[batch] "}) labels the
- * streamed output. {@code timeoutSeconds} defaults to ten minutes. Each output
- * line is rendered through {@link ApiLogFormatter} just like the API process logs. Replaces the previous
- * {@code godotenv -f <file> <cmd>} wrapper.
- */
 public class ProcessFacade {
     private static final String DEFAULT_LOG_PREFIX = "[batch] ";
 
@@ -52,11 +42,10 @@ public class ProcessFacade {
             throw new IllegalArgumentException("execCmd requires options");
         }
         List<String> command = toStringList(options.get("args"));
-        Map<String, String> envDefaults = new LinkedHashMap<>();
         String envFile = string(options.get("envFile"));
-        if (envFile != null && !envFile.isBlank()) {
-            envDefaults.putAll(dotenvParser.parse(Path.of(envFile)));
-        }
+        Map<String, String> envDefaults = envFile != null && !envFile.isBlank()
+                ? dotenvParser.parse(Path.of(envFile))
+                : Map.of();
         Map<String, String> explicitEnv = toStringMap(options.get("env"));
         UnaryOperator<String> effective = key -> {
             String value = explicitEnv.get(key);
@@ -65,8 +54,8 @@ public class ProcessFacade {
             }
             return value == null ? envDefaults.get(key) : value;
         };
-        Map<String, String> envOverrides = new LinkedHashMap<>(databaseEnv.apply(effective));
-        envOverrides.putAll(explicitEnv);
+        Map<String, String> dbEnv = databaseEnv.apply(effective);
+        Map<String, String> envOverrides = mergeEnvOverrides(dbEnv, explicitEnv);
         String configuredLogPrefix = string(options.get("logPrefix"));
         String logPrefix = configuredLogPrefix == null ? DEFAULT_LOG_PREFIX : configuredLogPrefix;
         Duration timeout = timeout(options.get("timeoutSeconds"));
@@ -74,14 +63,29 @@ public class ProcessFacade {
         return commandRunner.run(spec, event -> System.out.println(logFormatter.line(logPrefix, event)));
     }
 
+    private static Map<String, String> mergeEnvOverrides(
+            Map<String, String> dbEnv,
+            Map<String, String> explicitEnv) {
+        if (dbEnv == null || dbEnv.isEmpty()) {
+            return explicitEnv;
+        }
+        if (explicitEnv.isEmpty()) {
+            return dbEnv;
+        }
+        Map<String, String> merged = LinkedHashMap.newLinkedHashMap(dbEnv.size() + explicitEnv.size());
+        merged.putAll(dbEnv);
+        merged.putAll(explicitEnv);
+        return merged;
+    }
+
     private static List<String> toStringList(Object value) {
         List<String> command;
         if (value instanceof List<?> list) {
-            command = stringifyItems(list);
+            command = stringifyItems(list, list.size());
         } else if (value instanceof Object[] array) {
-            command = stringifyItems(Arrays.asList(array));
+            command = stringifyItems(Arrays.asList(array), array.length);
         } else if (value instanceof Iterable<?> iterable) {
-            command = stringifyItems(iterable);
+            command = stringifyItems(iterable, 8);
         } else {
             throw new IllegalArgumentException("execCmd requires 'args' as a non-empty list");
         }
@@ -91,8 +95,8 @@ public class ProcessFacade {
         return command;
     }
 
-    private static List<String> stringifyItems(Iterable<?> values) {
-        List<String> items = new ArrayList<>();
+    private static List<String> stringifyItems(Iterable<?> values, int initialCapacity) {
+        List<String> items = new ArrayList<>(initialCapacity);
         for (Object item : values) {
             if (item == null) {
                 throw new IllegalArgumentException("execCmd 'args' entries must not be null");
@@ -109,7 +113,10 @@ public class ProcessFacade {
         if (!(value instanceof Map<?, ?> map)) {
             throw new IllegalArgumentException("execCmd 'env' must be a map when provided");
         }
-        Map<String, String> result = new LinkedHashMap<>();
+        if (map.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> result = LinkedHashMap.newLinkedHashMap(map.size());
         map.forEach((key, entryValue) -> {
             String envKey = key == null ? null : String.valueOf(key);
             if (envKey == null || envKey.isBlank()) {

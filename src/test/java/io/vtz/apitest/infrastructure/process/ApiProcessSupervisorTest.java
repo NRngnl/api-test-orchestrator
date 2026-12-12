@@ -67,6 +67,22 @@ class ApiProcessSupervisorTest {
         }
     }
 
+    @Test
+    void nullLogConsumersStillDrainProcessOutputUntilExit() throws InterruptedException {
+        ApiProcessSupervisor supervisor = new ApiProcessSupervisor();
+        try {
+            ApiProcessSpec spec = spec(List.of("sh", "-c", "yes line | head -n 50000"), Duration.ofSeconds(5));
+
+            supervisor.start(spec, null, null);
+            waitUntilNotRunning(supervisor, EXIT_BOUND);
+
+            assertFalse(supervisor.isRunning());
+            assertEquals(0, supervisor.stop());
+        } finally {
+            supervisor.stop();
+        }
+    }
+
     private static ApiProcessSpec spec(List<String> command, Duration timeout) {
         return new ApiProcessSpec(
                 command,

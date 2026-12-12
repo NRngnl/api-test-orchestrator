@@ -57,4 +57,23 @@ class JsonLogParserTest {
         assertEquals(LogLevel.ERROR, event.level());
         assertEquals("boom", event.message());
     }
+
+    @Test
+    void parsesUtcIsoTimestampsIncludingLeapDaysAndFractionalNanos() {
+        LogEvent leap = parser.parse("{\"time\":\"2024-02-29T23:59:59.123456789Z\",\"level\":\"info\",\"status\":200}");
+        LogEvent shortFrac = parser.parse("{\"time\":\"2000-02-29T00:00:00.1Z\",\"level\":\"warning\",\"status\":503}");
+        LogEvent invalidDate = parser.parse("{\"time\":\"2026-02-30T00:00:00Z\",\"level\":\"debug\",\"status\":999}");
+
+        assertEquals(Instant.parse("2024-02-29T23:59:59.123456789Z"), leap.timestamp());
+        assertEquals(LogLevel.INFO, leap.level());
+        assertEquals(200, leap.status());
+
+        assertEquals(Instant.parse("2000-02-29T00:00:00.1Z"), shortFrac.timestamp());
+        assertEquals(LogLevel.WARN, shortFrac.level());
+        assertEquals(503, shortFrac.status());
+
+        assertTrue(invalidDate.structured());
+        assertEquals(LogLevel.DEBUG, invalidDate.level());
+        assertEquals(999, invalidDate.status());
+    }
 }

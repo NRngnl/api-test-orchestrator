@@ -13,6 +13,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
@@ -65,16 +66,18 @@ import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -98,6 +101,13 @@ final class NettyMockServer {
     private static volatile SslContext cachedSelfSignedSslContext;
 
     private static final Method RELEASE_HTTP_CLIENTS = resolveReleaseHttpClients();
+
+    private static final HttpDecoderConfig HTTP_DECODER_CONFIG = new HttpDecoderConfig()
+            .setMaxInitialLineLength(DEFAULT_MAX_INITIAL_LINE_LENGTH)
+            .setMaxHeaderSize(DEFAULT_MAX_HEADER_SIZE);
+
+    private static final ConnectionCloseOutboundHandler CONNECTION_CLOSE_HANDLER =
+            new ConnectionCloseOutboundHandler();
 
     private static final CorsConfig CORS_CONFIG = CorsConfigBuilder.forAnyOrigin()
             .allowNullOrigin()
@@ -177,9 +187,6 @@ final class NettyMockServer {
     }
 
     private Channel bindChannel(int requestedPort, SslContext sslContext, boolean keepAlive) {
-        HttpDecoderConfig decoderConfig = new HttpDecoderConfig()
-                .setMaxInitialLineLength(DEFAULT_MAX_INITIAL_LINE_LENGTH)
-                .setMaxHeaderSize(DEFAULT_MAX_HEADER_SIZE);
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(SharedLoops.BOSS, SharedLoops.WORKERS)
                 .channel(NioServerSocketChannel.class)
@@ -200,9 +207,9 @@ final class NettyMockServer {
                         if (sslContext != null) {
                             pipeline.addLast(sslContext.newHandler(channel.alloc()));
                         }
-                        pipeline.addLast(new HttpServerCodec(decoderConfig));
+                        pipeline.addLast(new HttpServerCodec(HTTP_DECODER_CONFIG));
                         if (!keepAlive) {
-                            pipeline.addLast(new ConnectionCloseOutboundHandler());
+                            pipeline.addLast(CONNECTION_CLOSE_HANDLER);
                         }
                         pipeline.addLast(new DecoderFailureHandler());
                         pipeline.addLast(new HttpObjectAggregator(DEFAULT_MAX_CONTENT_LENGTH));
@@ -453,6 +460,7 @@ final class NettyMockServer {
             long keyLength) {
     }
 
+    @ChannelHandler.Sharable
     private static final class ConnectionCloseOutboundHandler extends ChannelOutboundHandlerAdapter {
         @Override
         public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
@@ -461,12 +469,14 @@ final class NettyMockServer {
                     ctx.write(msg, promise);
                     return;
                 }
-                if (!response.headers().contains(HttpHeaderNames.CONNECTION)) {
-                    response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+                HttpHeaders headers = response.headers();
+                String connection = headers.get(HttpHeaderNames.CONNECTION);
+                if (connection == null) {
+                    headers.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
                     ctx.write(msg, promise.unvoid()).addListener(ChannelFutureListener.CLOSE);
                     return;
                 }
-                if (HttpHeaderValues.CLOSE.contentEqualsIgnoreCase(response.headers().get(HttpHeaderNames.CONNECTION))) {
+                if (HttpHeaderValues.CLOSE.contentEqualsIgnoreCase(connection)) {
                     ctx.write(msg, promise.unvoid()).addListener(ChannelFutureListener.CLOSE);
                     return;
                 }
@@ -506,10 +516,18 @@ final class NettyMockServer {
 
     private static final class RequestHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
         private final NettyMockServer server;
-        private volatile CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
+        private ChannelFutureListener doneListener;
+        private boolean inFlight;
+        private boolean autoReadPaused;
+        private Deque<Runnable> pending;
 
         RequestHandler(NettyMockServer server) {
             this.server = server;
+        }
+
+        @Override
+        public void handlerAdded(ChannelHandlerContext ctx) {
+            this.doneListener = future -> onRequestDone(ctx);
         }
 
         @Override
@@ -519,33 +537,84 @@ final class NettyMockServer {
                 karateRequest = toRequest(nettyRequest, server.ssl);
             } catch (Exception e) {
                 LOG.warn("bad request '{}': {}", nettyRequest.uri(), e.getMessage());
-                FullHttpResponse badRequest = errorResponse(
-                        HttpResponseStatus.BAD_REQUEST, "bad request: " + e.getMessage());
-                answerInTurn(ctx, done -> ctx.writeAndFlush(badRequest).addListener(done));
+                String message = "bad request: " + e.getMessage();
+                if (!inFlight) {
+                    ctx.writeAndFlush(errorResponse(HttpResponseStatus.BAD_REQUEST, message));
+                    return;
+                }
+                enqueue(ctx, () -> {
+                    try {
+                        ctx.writeAndFlush(errorResponse(HttpResponseStatus.BAD_REQUEST, message))
+                                .addListener(doneListener);
+                    } catch (Throwable t) {
+                        onRequestDone(ctx);
+                        if (ctx.channel().isActive()) {
+                            ctx.close();
+                        }
+                    }
+                });
                 return;
             }
-            answerInTurn(ctx, done -> handle(ctx, karateRequest, done));
+            Runnable task = () -> handle(ctx, karateRequest, doneListener);
+            if (!inFlight) {
+                inFlight = true;
+                dispatch(ctx, task);
+            } else {
+                enqueue(ctx, task);
+            }
         }
 
-        private void answerInTurn(ChannelHandlerContext ctx, java.util.function.Consumer<ChannelFutureListener> task) {
-            ctx.channel().config().setAutoRead(false);
-            CompletableFuture<Void> current = new CompletableFuture<>();
-            CompletableFuture<Void> previous = tail;
-            tail = current;
-            previous.whenCompleteAsync((ignored, error) -> {
-                ChannelFutureListener done = future -> current.complete(null);
-                try {
-                    task.accept(done);
-                } catch (Throwable t) {
-                    current.complete(null);
-                    throw t;
+        private void enqueue(ChannelHandlerContext ctx, Runnable task) {
+            if (!autoReadPaused) {
+                autoReadPaused = true;
+                ctx.channel().config().setAutoRead(false);
+            }
+            if (pending == null) {
+                pending = new ArrayDeque<>(2);
+            }
+            pending.addLast(task);
+        }
+
+        private void dispatch(ChannelHandlerContext ctx, Runnable task) {
+            try {
+                server.handlers.execute(task);
+            } catch (RejectedExecutionException e) {
+                onRequestDone(ctx);
+                if (ctx.channel().isActive()) {
+                    ctx.close();
                 }
-            }, server.handlers);
-            current.whenComplete((ignored, error) -> {
-                if (tail == current && ctx.channel().isActive()) {
+            }
+        }
+
+        private void onRequestDone(ChannelHandlerContext ctx) {
+            if (!ctx.executor().inEventLoop()) {
+                ctx.executor().execute(() -> onRequestDone(ctx));
+                return;
+            }
+            if (pending != null) {
+                Runnable next = pending.pollFirst();
+                if (next != null) {
+                    dispatch(ctx, next);
+                    return;
+                }
+            }
+            inFlight = false;
+            if (autoReadPaused) {
+                autoReadPaused = false;
+                if (ctx.channel().isActive()) {
                     ctx.channel().config().setAutoRead(true);
                 }
-            });
+            }
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) {
+            if (pending != null) {
+                pending.clear();
+            }
+            inFlight = false;
+            autoReadPaused = false;
+            ctx.fireChannelInactive();
         }
 
         private void handle(ChannelHandlerContext ctx, HttpRequest request, ChannelFutureListener done) {
@@ -576,9 +645,16 @@ final class NettyMockServer {
                         .addListener(done);
             } catch (Throwable t) {
                 LOG.error("mock handler error: {}", t.toString());
-                ctx.writeAndFlush(errorResponse(HttpResponseStatus.INTERNAL_SERVER_ERROR, t.getMessage()))
-                        .addListener(done)
-                        .addListener(ChannelFutureListener.CLOSE);
+                try {
+                    ctx.writeAndFlush(errorResponse(HttpResponseStatus.INTERNAL_SERVER_ERROR, t.getMessage()))
+                            .addListener(done)
+                            .addListener(ChannelFutureListener.CLOSE);
+                } catch (Throwable writeFailure) {
+                    onRequestDone(ctx);
+                    if (ctx.channel().isActive()) {
+                        ctx.close();
+                    }
+                }
             }
         }
 
@@ -666,15 +742,31 @@ final class NettyMockServer {
         request.setMethod(nettyRequest.method().name());
         HttpHeaders nettyHeaders = nettyRequest.headers();
         Map<String, List<String>> headers = HashMap.newHashMap(nettyHeaders.size());
-        nettyHeaders.forEach(entry ->
-                headers.computeIfAbsent(entry.getKey(), key -> new ArrayList<>()).add(entry.getValue()));
-        request.setHeaders(headers);
-        String host = nettyHeaders.get(HttpHeaderNames.HOST);
-        if (host != null) {
-            String proto = nettyHeaders.get("X-Forwarded-Proto");
-            if (proto == null) {
-                proto = ssl ? "https" : "http";
+        String host = null;
+        String forwardedProto = null;
+        for (Map.Entry<String, String> entry : nettyHeaders) {
+            String key = entry.getKey();
+            String value = entry.getValue();
+            if (host == null && HttpHeaderNames.HOST.contentEqualsIgnoreCase(key)) {
+                host = value;
+            } else if (forwardedProto == null && "X-Forwarded-Proto".equalsIgnoreCase(key)) {
+                forwardedProto = value;
             }
+            List<String> existing = headers.get(key);
+            if (existing == null) {
+                headers.put(key, List.of(value));
+            } else if (existing instanceof ArrayList<String> list) {
+                list.add(value);
+            } else {
+                List<String> list = new ArrayList<>(existing.size() + 1);
+                list.addAll(existing);
+                list.add(value);
+                headers.put(key, list);
+            }
+        }
+        request.setHeaders(headers);
+        if (host != null) {
+            String proto = forwardedProto != null ? forwardedProto : (ssl ? "https" : "http");
             request.setUrlBase(proto + "://" + host);
         }
         ByteBuf content = nettyRequest.content();
@@ -693,21 +785,30 @@ final class NettyMockServer {
                 ? HttpResponseStatus.valueOf(karateResponse.getStatus())
                 : HttpResponseStatus.valueOf(karateResponse.getStatus(), statusText);
         byte[] bodyBytes = karateResponse.getBodyBytes();
-        ByteBuf content = bodyBytes == null || bodyBytes.length == 0
+        int bodyLength = bodyBytes == null ? 0 : bodyBytes.length;
+        ByteBuf content = bodyLength == 0
                 ? Unpooled.EMPTY_BUFFER
                 : Unpooled.wrappedBuffer(bodyBytes);
         DefaultFullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, content);
+        HttpHeaders responseHeaders = response.headers();
         Map<String, List<String>> headers = karateResponse.getHeaders();
-        if (headers != null) {
-            headers.forEach((name, values) -> {
-                if (values != null) {
-                    for (String value : values) {
-                        response.headers().add(name, value);
+        if (headers != null && !headers.isEmpty()) {
+            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+                List<String> values = entry.getValue();
+                if (values == null || values.isEmpty()) {
+                    continue;
+                }
+                String name = entry.getKey();
+                if (values.size() == 1) {
+                    responseHeaders.add(name, values.getFirst());
+                } else {
+                    for (int i = 0, size = values.size(); i < size; i++) {
+                        responseHeaders.add(name, values.get(i));
                     }
                 }
-            });
+            }
         }
-        response.headers().set(HttpHeaderNames.CONTENT_LENGTH, bodyBytes == null ? 0 : bodyBytes.length);
+        responseHeaders.set(HttpHeaderNames.CONTENT_LENGTH, bodyLength);
         return response;
     }
 

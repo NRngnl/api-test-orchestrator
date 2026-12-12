@@ -231,7 +231,7 @@ class KarateMockServerRegistryTest {
                 Feature: echo
                 Scenario: pathMatches('/items') && methodIs('post')
                 * def responseHeaders = { 'X-Tag': ['one', 'two'] }
-                * def response = { query: '#(requestParams.q[0])', body: '#(request.name)', hdr: '#(requestHeaders["X-Client"][0])' }
+                * def response = { query: '#(requestParams.q[0])', body: '#(request.name)', hdr: '#(requestHeaders["X-Client"][0])', multi: '#(requestHeaders["X-Multi"])' }
                 """);
         KarateMockServerRegistry registry = new KarateMockServerRegistry();
         try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
@@ -241,6 +241,8 @@ class KarateMockServerRegistryTest {
                             URI.create("http://127.0.0.1:" + running.port() + "/api/items?q=hello"))
                     .header("Content-Type", "application/json")
                     .header("X-Client", "ato")
+                    .header("X-Multi", "first")
+                    .header("X-Multi", "second")
                     .POST(HttpRequest.BodyPublishers.ofString("{\"name\":\"widget\"}"))
                     .build();
             HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
@@ -249,7 +251,38 @@ class KarateMockServerRegistryTest {
             assertTrue(response.body().contains("\"query\":\"hello\""), response.body());
             assertTrue(response.body().contains("\"body\":\"widget\""), response.body());
             assertTrue(response.body().contains("\"hdr\":\"ato\""), response.body());
+            assertTrue(response.body().contains("\"multi\":[\"first\",\"second\"]"), response.body());
             assertEquals(List.of("one", "two"), response.headers().allValues("X-Tag"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void keepAliveConnectionAnswersPipelinedRequestsInStrictOrder(@TempDir Path tempDir) throws Exception {
+        Path feature = Files.writeString(tempDir.resolve("pipeline.feature"), """
+                Feature: pipeline
+                Scenario: pathMatches('/seq/{n}')
+                * def responseDelay = pathParams.n == '1' ? 40 : 0
+                * def response = { seq: '#(pathParams.n)' }
+                """);
+        int port = availablePort();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            registry.start(new MockServerSpec(
+                    feature.toString(), port, false, null, null, null, true, true, Map.of(), StopMode.FAST, true));
+            try (Socket persistent = new Socket("127.0.0.1", port)) {
+                persistent.setSoTimeout(5_000);
+                String pipelined = "GET /seq/1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+                        + "GET /seq/2 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+                        + "GET /seq/3 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+                persistent.getOutputStream().write(pipelined.getBytes(StandardCharsets.US_ASCII));
+                persistent.getOutputStream().flush();
+
+                assertTrue(readHttpResponseBody(persistent.getInputStream()).contains("\"seq\":\"1\""));
+                assertTrue(readHttpResponseBody(persistent.getInputStream()).contains("\"seq\":\"2\""));
+                assertTrue(readHttpResponseBody(persistent.getInputStream()).contains("\"seq\":\"3\""));
+            }
         } finally {
             registry.stopAll();
         }
@@ -259,7 +292,10 @@ class KarateMockServerRegistryTest {
         String request = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
         socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
         socket.getOutputStream().flush();
-        InputStream in = socket.getInputStream();
+        return readHttpResponseBody(socket.getInputStream());
+    }
+
+    private static String readHttpResponseBody(InputStream in) throws IOException {
         StringBuilder headerBuilder = new StringBuilder();
         int prev = -1;
         int cur;

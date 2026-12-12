@@ -14,6 +14,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -61,6 +62,27 @@ class ConsoleAppEventsTest {
 
         assertFalse(dumped.contains("/orders"));
         assertTrue(dumped.contains("  REQUEST /billing"));
+    }
+
+    @Test
+    void skipsFormattingForRejectedEventsWhenFailedOnlyIsFalse() {
+        FrameworkConfig.Logging logging = new FrameworkConfig.Logging();
+        logging.colors = false;
+        ConsoleAppEvents events = new ConsoleAppEvents(
+                new LogFilterRule(LogLevel.WARN, List.of(), List.of(Pattern.compile("health"))),
+                new ApiLogFormatter(logging),
+                false);
+
+        events.stdout("api", event("req-1", "REQUEST", "/orders"));
+        events.stdout("api", new LogEvent(
+                Instant.now(), LogLevel.ERROR, "health check", "health check", true,
+                "req-2", "/health", "GET", 500, null, null, null));
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+
+        events.stdout("api", new LogEvent(
+                Instant.now(), LogLevel.ERROR, "boom", "boom", true,
+                "req-3", "/orders", "POST", 500, null, "err", null));
+        assertEquals("[api] boom\n", out.toString(StandardCharsets.UTF_8));
     }
 
     private static ConsoleAppEvents events(boolean failedOnly) {

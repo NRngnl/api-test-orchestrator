@@ -7,6 +7,7 @@ import io.vtz.apitest.domain.test.TestRunResult;
 import io.karatelabs.core.FeatureResult;
 import io.karatelabs.core.Runner;
 import io.karatelabs.core.SuiteResult;
+import io.karatelabs.http.HttpClientFactory;
 import io.karatelabs.output.LogLevel;
 
 import java.nio.file.Path;
@@ -17,22 +18,23 @@ import java.util.Locale;
 public class KarateCoreRunner implements KarateRunnerPort {
     @Override
     public TestRunResult run(TestRunRequest request) {
-        Runner.Builder builder = configureBuilder(request);
-
-        SuiteResult result = builder.parallel(request.threads());
-        Path reportDir = result.getReportDir();
-        return new TestRunResult(
-                result.getFeatureCount(),
-                result.getFeatureFailedCount(),
-                result.getScenarioCount(),
-                result.getScenarioFailedCount(),
-                Duration.ofMillis(result.getDurationMillis()),
-                reportDir,
-                result.getErrors(),
-                featureResults(result));
+        try (PooledHttpClientFactory httpClientFactory = new PooledHttpClientFactory(request.threads())) {
+            Runner.Builder builder = configureBuilder(request, httpClientFactory);
+            SuiteResult result = builder.parallel(request.threads());
+            Path reportDir = result.getReportDir();
+            return new TestRunResult(
+                    result.getFeatureCount(),
+                    result.getFeatureFailedCount(),
+                    result.getScenarioCount(),
+                    result.getScenarioFailedCount(),
+                    Duration.ofMillis(result.getDurationMillis()),
+                    reportDir,
+                    result.getErrors(),
+                    featureResults(result));
+        }
     }
 
-    static Runner.Builder configureBuilder(TestRunRequest request) {
+    static Runner.Builder configureBuilder(TestRunRequest request, HttpClientFactory httpClientFactory) {
         Runner.Builder builder = Runner.builder()
                 .path(request.paths())
                 .outputHtmlReport(request.outputHtml())
@@ -41,8 +43,11 @@ public class KarateCoreRunner implements KarateRunnerPort {
                 .outputJunitXml(request.outputJunitXml())
                 .backupOutputDir(request.backupReportDir())
                 .captureStepLogs(request.effectiveCaptureStepLogs())
+                .retainCallResults(false)
+                .retainStepLogs(false)
                 .logLevel(toKarateLogLevel(request.consoleLevel()))
-                .outputConsoleSummary(true);
+                .outputConsoleSummary(shouldOutputConsoleSummary(request.consoleLevel()))
+                .httpClientFactory(httpClientFactory);
 
         if (!request.tags().isEmpty()) {
             builder.tags(request.tags().toArray(String[]::new));
@@ -61,6 +66,14 @@ public class KarateCoreRunner implements KarateRunnerPort {
         }
         request.systemProperties().forEach(builder::systemProperty);
         return builder;
+    }
+
+    static boolean shouldOutputConsoleSummary(String consoleLevel) {
+        if (consoleLevel == null || consoleLevel.isBlank()) {
+            return true;
+        }
+        String normalized = consoleLevel.trim().toUpperCase(Locale.ROOT);
+        return !normalized.equals("OFF") && !normalized.equals("NONE");
     }
 
     static LogLevel toKarateLogLevel(String consoleLevel) {

@@ -15,17 +15,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Behavior-focused tests for {@link ApiLogFormatter}. Assertions target the coloring contract
- * (base tint wraps the line, a highlighted value is closed by RESET and the base resumes, nothing
- * leaks past the line) rather than specific palette numbers — except for status, where the red vs
- * green distinction IS the contract. Escape codes come from the single {@link #sgr} builder.
- */
 class ApiLogFormatterTest {
     private static final char ESC = 27;
     private static final String RESET = sgr("0");
-    private static final String STATUS_ERROR = sgr("31", "1"); // red, bold — status >= 400
-    private static final String STATUS_OK = sgr("32");         // green    — status <  400
+    private static final String STATUS_ERROR = sgr("31", "1");
+    private static final String STATUS_OK = sgr("32");
     private static final String BRIGHT_BLUE = sgr("94");
     private static final String BRIGHT_WHITE_DIMMED = sgr("97") + sgr("2");
     private static final String BRIGHT_RED = sgr("91");
@@ -33,8 +27,6 @@ class ApiLogFormatterTest {
     private static final String BRIGHT_CYAN = sgr("96");
     private static final String BLUE = sgr("34");
     private static final String ERROR_JSON = "{\"level\":\"ERROR\",\"msg\":\"boom\"}";
-
-    // --- helpers -----------------------------------------------------------------------------
 
     private static String sgr(String... codes) {
         StringBuilder out = new StringBuilder();
@@ -61,7 +53,6 @@ class ApiLogFormatterTest {
         return logging;
     }
 
-    /** The leading run of SGR sequences on a colored line — its base tint. */
     private static String baseOf(String line) {
         int i = 0;
         while (i < line.length() && line.charAt(i) == ESC) {
@@ -84,11 +75,6 @@ class ApiLogFormatterTest {
         return count;
     }
 
-    /**
-     * Asserts {@code token} appears wrapped in a color (immediately preceded by an SGR sequence),
-     * is closed by RESET, and the base tint resumes right after — proving the highlight color does
-     * not leak past the value.
-     */
     private static void assertHighlighted(String line, String token) {
         int i = line.indexOf(token);
         assertTrue(i > 0, () -> "token not found: <" + token + "> in " + line);
@@ -98,12 +84,9 @@ class ApiLogFormatterTest {
                 () -> "token not closed by RESET+base (leak): " + line);
     }
 
-    // --- base coloring -----------------------------------------------------------------------
-
     @Test
     void wrapsWholeLineInConfigurableBaseWithTrailingReset() {
         String line = apiLine(ERROR_JSON);
-        // Whole line = base + prefix + body + RESET, with no interior escapes for a non-highlight line.
         assertEquals(baseOf(line) + "[api] " + ERROR_JSON + RESET, line);
     }
 
@@ -114,7 +97,6 @@ class ApiLogFormatterTest {
         String magenta = new ApiLogFormatter(logging(true, "ERROR", "magenta")).apiLine(event);
 
         assertNotEquals(baseOf(red), baseOf(magenta), "configured color should change the base tint");
-        // Everything after the base (prefix + body + reset) is identical regardless of color.
         assertEquals(red.substring(baseOf(red).length()), magenta.substring(baseOf(magenta).length()));
     }
 
@@ -157,8 +139,6 @@ class ApiLogFormatterTest {
         assertEquals("[api] not-json", new ApiLogFormatter(logging(true, "ERROR", "red")).apiLine(event));
     }
 
-    // --- key / pattern highlighting ----------------------------------------------------------
-
     @Test
     void highlightsSqlQueryValue() {
         String line = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL exec\",\"sql\":\"SELECT 1\"}");
@@ -168,14 +148,12 @@ class ApiLogFormatterTest {
 
     @Test
     void highlightsSqlValueContainingJsonEscapes() {
-        // Regression: a decoded sql value with quotes must still match the escaped raw wire form.
         String line = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"sql\":\"SELECT \\\"x\\\"\"}");
-        assertHighlighted(line, "SELECT \\\"x\\\""); // escaped form as it appears in the raw line
+        assertHighlighted(line, "SELECT \\\"x\\\"");
     }
 
     @Test
     void highlightsSqlFieldValueNotItsOccurrenceInMessage() {
-        // The same text appears in msg and in the sql field; only the anchored sql field is highlighted.
         String line = apiLine("{\"level\":\"INFO\",\"msg\":\"ran SELECT 1 now\",\"sql\":\"SELECT 1\"}");
         assertTrue(line.contains("\"msg\":\"ran SELECT 1 now\""), "msg text must stay plain: " + line);
         assertTrue(line.contains("\"sql\":\"" + sgr("93") + "SELECT 1" + RESET), "sql field must be highlighted: " + line);
@@ -185,6 +163,20 @@ class ApiLogFormatterTest {
     void highlightsRowsAffected() {
         String line = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"sql\":\"SELECT 1\",\"rows_affected\":42}");
         assertHighlighted(line, "42");
+    }
+
+    @Test
+    void highlightsSqlAndRowsAffectedRegardlessOfFieldOrder() {
+        String line = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"rows_affected\":42,\"sql\":\"SELECT 1\"}");
+        assertHighlighted(line, "42");
+        assertHighlighted(line, "SELECT 1");
+        assertTrue(line.endsWith(RESET), line);
+    }
+
+    @Test
+    void highlightsRowsAffectedFieldWhenSqlContainsRowsAffectedText() {
+        String line = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"sql\":\"SELECT '\\\"rows_affected\\\":42'\",\"rows_affected\":7}");
+        assertHighlighted(line, "7");
     }
 
     @Test
@@ -211,7 +203,6 @@ class ApiLogFormatterTest {
 
     @Test
     void highlightsStatusByThreshold() {
-        // Boundary coverage for `status >= 400`: 199/399 -> green, 400/500 -> red.
         assertStatusColor(199, STATUS_OK);
         assertStatusColor(399, STATUS_OK);
         assertStatusColor(400, STATUS_ERROR);
@@ -231,8 +222,6 @@ class ApiLogFormatterTest {
         assertTrue(line.contains(STATUS_ERROR + "404" + RESET), line);
     }
 
-    // --- indentation, null, and highlight gating ---------------------------------------------
-
     @Test
     void indentedApiLineUsesTwoSpacePrefix() {
         LogEvent event = new JsonLogParser().parse(ERROR_JSON);
@@ -250,7 +239,6 @@ class ApiLogFormatterTest {
 
     @Test
     void highlightsAreSuppressedWhenColorsDisabled() {
-        // A highlightable REQUEST/status line with colors off must emit no escapes at all.
         String json = "{\"level\":\"INFO\",\"msg\":\"REQUEST\",\"status\":500}";
         String line = new ApiLogFormatter(logging(false, "INFO", "green"))
                 .apiLine(new JsonLogParser().parse(json));
@@ -258,11 +246,8 @@ class ApiLogFormatterTest {
         assertEquals(0, escapeCount(line));
     }
 
-    // --- leak safety: escape sequences in untrusted log content ------------------------------
-
     @Test
     void doesNotInjectEscapeSequencesFromLogContent() {
-        // Attacker-influenced content: a real ESC byte smuggled after the JSON object.
         String malicious = "{\"level\":\"INFO\",\"msg\":\"SQL\"}" + ESC + "[5m PWNED";
         String line = apiLine(malicious);
         assertFalse(line.contains(ESC + "[5m"), "raw escape sequence leaked into output: " + line);

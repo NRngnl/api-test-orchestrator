@@ -57,6 +57,12 @@ class FeatureBridgeTest {
         assertEquals(2, bridge.dbQuery("SELECT 1").size());
         assertEquals(3, bridge.dbUpdate("UPDATE cases SET status = 'CLOSED'"));
         assertEquals(10, bridge.insertSafe("cases", Map.of("status", "OPEN")).get("id"));
+        assertEquals(2, bridge.insertRows("cases", List.of(Map.of("status", "A"), Map.of("status", "B"))).size());
+        assertEquals(20, bridge.insertRows("audit", "events", List.of(Map.of("source", "batch"))).getFirst().get("id"));
+        bridge.truncateTables(List.of("cases", "items"));
+        bridge.truncateTables("audit", List.of("events"));
+        assertEquals(List.of("cases", "items"), databasePort.lastTruncatedTables);
+        assertEquals(List.of("events"), auditDatabasePort.lastTruncatedTables);
         assertEquals(5, bridge.dbUpdate("audit", "UPDATE events SET handled = 1"));
         assertEquals(20, bridge.insertSafe("audit", "events", Map.of("source", "feature")).get("id"));
         assertEquals("2026-07-07", bridge.dateToString(bridge.sqlDate(2026, 7, 7), "yyyy-MM-dd"));
@@ -125,6 +131,7 @@ class FeatureBridgeTest {
     private static class RecordingDatabasePort implements DatabasePort {
         private final int affectedRows;
         private final int generatedId;
+        private List<String> lastTruncatedTables;
 
         private RecordingDatabasePort(int affectedRows, int generatedId) {
             this.affectedRows = affectedRows;
@@ -148,6 +155,11 @@ class FeatureBridgeTest {
 
         @Override
         public void truncateTable(String table) {
+        }
+
+        @Override
+        public void truncateTables(List<String> tables) {
+            this.lastTruncatedTables = tables;
         }
 
         @Override
