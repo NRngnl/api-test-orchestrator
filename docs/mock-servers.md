@@ -2,22 +2,23 @@
 
 ## Restarting a Mock on the Same Port
 
-Mocks send `Connection: close` on every response a mock scenario produces,
-added to the feature's own `configure responseHeaders` and scenario
-`responseHeaders`. A `Connection` header set by the feature is kept. These
-responses do not carry it: the 404 for a request that matches no scenario,
-responses passed through with `karate.proceed()`, CORS preflight responses, and
-500 responses for a failed mock scenario. Otherwise a client holds
-no pooled connection to a stopped mock, so a scenario can stop a fixed-port mock,
-start it again on the same port and call it with the same HTTP client.
+Mocks run on a shared daemon Netty `EventLoopGroup` with explicit `SO_REUSEADDR`
+and per-mock channel groups. By default (`karate.mockKeepAlive: false`), mocks
+add `Connection: close` and close the channel after flush on every non-1xx
+response (including 200, 404, 500, CORS preflight, and `karate.proceed()`, while
+leaving `100 Continue` untouched). A `Connection` header set by the mock feature
+is kept. Clients hold no stale pooled connection to a stopped mock, so a
+scenario can stop a fixed-port mock, start it again on the same port, and call
+it with the same HTTP client without `NoHttpResponseException`.
 
-With this default, a request from Karate's own HTTP client to a mock logs one
-`ERROR ... HttpServerHandler - http server pipeline error: java.net.SocketException: Connection reset`
-line after the response. The response is not affected. `karate.mockKeepAlive: true`
-avoids the line.
+When `start` targets a fixed port that already runs a mock with the same TLS
+context and `keepAlive` setting, ato swaps the `MockHandler` in place without
+closing or re-binding the socket. Parsed mock features and TLS `SslContext`
+instances (PEM files keyed by path/mtime/size, and the self-signed fallback) are
+cached across starts.
 
-In `fast` mode a stopped mock does not release its outbound HTTP clients, for
-example those used by `karate.proceed()`. `wait` mode releases them.
+In `fast` mode a stopped mock releases its outbound HTTP clients only when idle.
+`wait` mode waits for in-flight handler tasks to complete before releasing them.
 
 `karate.mockKeepAlive: true` restores keep-alive. A same-scenario restart on one
 port can then fail on the second call with `NoHttpResponseException`, because
@@ -27,9 +28,11 @@ than that.
 
 `karate.mockStopMode` controls what `stop` and `stopAll` wait for:
 
-- `fast` (default) returns once the port refuses connections and can be bound
+- `fast` (default) closes the listener and active channels immediately and returns
+  once the port refuses connections (IPv4 and IPv6 loopback) and can be bound
   again, for fixed and dynamic ports, for at most 70 seconds.
-- `wait` returns once Karate has shut the server down (`stopAndWait`).
+- `wait` additionally waits for in-flight mock handler tasks to finish and
+  releases outbound HTTP clients.
 
 If the port is still held after the wait, `stop` throws and the mock is dropped
 from the registry.
@@ -45,7 +48,9 @@ processes cannot listen on that port without `SO_REUSEADDR`. Dynamic ports are
 not reserved. If another socket holds the port when a mock starts, ato logs a
 warning and reserves the port again when the mock stops.
 
-The placeholder exists only after the first start on a port. In CI, also keep
+Configure `karate.mockPorts: [...]` to pre-reserve fixed mock ports at startup
+before database pools or apps open outbound connections. Without `mockPorts`,
+the placeholder exists only after the first start on a port. In CI, also keep
 fixed mock ports out of the kernel's ephemeral range
 (`net.ipv4.ip_local_port_range`), or reserve them, for example with
 `docker run --sysctl net.ipv4.ip_local_reserved_ports=<ports>`.

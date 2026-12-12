@@ -1,11 +1,13 @@
 ---
 name: api-test-orchestrator
-description: Run and write API scenario tests with api-test-orchestrator (ato), a Java CLI that starts one or more apps, mock HTTP servers and MySQL fixtures around the Karate v2 engine. Use it when asked to write or run Karate API tests with ato, test several apps together, run a suite in parallel workers or CI shards, mock an external HTTP service in a Karate test, or debug an ato run (config, ports, worker databases, exit codes).
+description: Run, write, migrate, and optimize API scenario tests with api-test-orchestrator (ato), a Java 27 CLI that starts one or more apps, mock HTTP servers and MySQL fixtures around the Karate v2 engine. Use it when asked to write, optimize, or run Karate API tests with ato, speed up CI runs, test several apps together, run a suite in parallel workers or CI shards, mock an external HTTP service in a Karate test, eliminate mock bind failures, or debug an ato run (config, ports, worker databases, exit codes).
 ---
 
 # api-test-orchestrator (ato)
 
-ato runs Karate v2 feature files. Java owns the apps, mocks, databases and logs. Features call a Java facade named `ato` through a thin `karate-config.js`.
+ato runs Karate v2 feature files on Java 27. Java owns the apps, mocks, databases and logs. Features call a Java facade named `ato` through a thin `karate-config.js`.
+
+For migrating an existing suite or squeezing maximum speed out of low-CPU CI runners (config, mocks, DB batching, replica sync, sharding, JVM flags), follow [references/ci-and-suite-optimization.md](references/ci-and-suite-optimization.md).
 
 ## How a run works
 
@@ -14,7 +16,7 @@ ato runs Karate v2 feature files. Java owns the apps, mocks, databases and logs.
 3. It runs Karate over the feature paths from the command line, else from `karate.defaultPaths` (default `src/test/java`).
 4. It stops the apps and mocks, prints `[engine] features=... failed=...` and exits 0 only if every scenario passed and no app crashed.
 
-Normal use is the runner image, which contains the CLI jar and the MySQL driver. Its entrypoint runs `java $JAVA_OPTS -cp "$ATO_CLASSPATH" ...ApiTestOrchestratorCli "$@"`, so arguments are CLI options. The default `ATO_CLASSPATH` includes `/mocks`, `/shareutils` and `/app`, so `classpath:foo.feature` finds `/mocks/foo.feature`. With no arguments it runs `--config /app/api-test-orchestrator.yml`.
+Normal use is the runner image (Corretto 27, `-XX:+UseCompactObjectHeaders` enabled by default unless overridden in `JAVA_OPTS`), which contains the CLI jar and the MySQL driver. Its entrypoint runs `java $JAVA_OPTS -cp "$ATO_CLASSPATH" ...ApiTestOrchestratorCli "$@"`, so arguments are CLI options. The default `ATO_CLASSPATH` includes `/mocks`, `/shareutils` and `/app`, so `classpath:foo.feature` finds `/mocks/foo.feature`. With no arguments it runs `--config /app/api-test-orchestrator.yml`.
 
 ```bash
 docker run --rm -v "$PWD":/work -w /work ghcr.io/nrngnl/api-test-orchestrator:latest --config /work/ato.yml /work/features
@@ -146,7 +148,8 @@ Exact signatures. `db` is a name from `database.targets`; the default is `databa
 | `.query(String sql)` / `.query(String sql, List params)` | list of row maps |
 | `.execute(String sql)` / `.execute(String sql, List params)` | affected row count |
 | `.insertSafe(String table, Map row)` / `.insertSafe(table, row, List ignoreKeys)` | inserted row map with the generated `id` |
-| `.truncateTable(String table)` | void |
+| `.insertRows(String table, List rows)` / `.insertRows(table, rows, List ignoreKeys)` | list of inserted row maps using one connection and JDBC batching |
+| `.truncateTable(String table)` / `.truncateTables(List tables)` | void (`truncateTables` batches on one connection) |
 | `ato.mocks().start(Map options)` / `.start(String feature)` | `RunningMockServer` with `id()`, `feature()`, `port()`, `ssl()`, `url()` |
 | `ato.mocks().stop(String id)` / `.stopAll()` | void |
 | `ato.mocks().runningServers()` | list of `RunningMockServer` |
@@ -156,7 +159,7 @@ Exact signatures. `db` is a name from `database.targets`; the default is `databa
 | `ato.ids()` | `randomString()`, `randomString(int length)` |
 | `ato.checksum()` | `md5(String)`, `sha256(String)` |
 
-`ato.helpers()` is a bridge with flat names for suites that already use global helpers: `dbQuery([db,] sql)`, `dbUpdate([db,] sql)`, `insertSafe([db,] table, row[, ignoreKeys])`, `truncateTable([db,] table)`, `startMockServer(opts)`, `stopMockServer(int port)`, `stopAllMockServers()`, `execCmd(opts)`, `isBefore(a,b)`, `isAfter(a,b)`, plus date, checksum and random-string helpers. Prefer the `ato.*` calls above in new features.
+`ato.helpers()` is a bridge with flat names for suites that already use global helpers: `dbQuery([db,] sql)`, `dbUpdate([db,] sql)`, `insertSafe([db,] table, row[, ignoreKeys])`, `insertRows([db,] table, rows[, ignoreKeys])`, `truncateTable([db,] table)`, `truncateTables([db,] tables)`, `startMockServer(opts)`, `stopMockServer(int port)`, `stopAllMockServers()`, `execCmd(opts)`, `isBefore(a,b)`, `isAfter(a,b)`, plus date, checksum and random-string helpers. Prefer the `ato.*` calls above in new features.
 
 `database.defaults`, `database.tableDefaults` and `database.generatedColumns` (also per target) fill columns that `insertSafe` leaves out.
 
@@ -169,7 +172,7 @@ Exact signatures. `db` is a name from `database.targets`; the default is `databa
 
 Options for `start(Map)`: `feature` (or `mock`, required), `port` (0 or absent picks a free port, read it from `port()`), `ssl` (default false), `certPath`/`cert` and `keyPath`/`key` (default to `ATO_MOCK_SSL_CERT_PATH` and `ATO_MOCK_SSL_KEY_PATH` when `ssl` is true), `pathPrefix`, `javaBridgeEnabled` (true), `requestExpressionsEnabled` (true), `args` (map given to the mock feature as arguments).
 
-Starting a mock on a fixed port that another mock already holds stops the old one first.
+Starting a mock on a fixed port that another mock already holds hot-swaps the `MockHandler` in place when TLS and `keepAlive` settings match (no socket close/re-bind or `TIME_WAIT`), or stops the old mock first when transport settings change.
 
 A mock feature is a Karate mock, for example:
 
@@ -195,15 +198,16 @@ Environment precedence for `execCmd`, lowest to highest: `envFile` entries, the 
 - `@parallel=false` is ignored by Karate v2. Use `@lock=<name>` on scenarios that must not overlap. The CLI prints `[engine:warn] <file>:<line> @parallel=false is ignored ...` for each tag line and does not fail the run.
 - `karate-config.js` runs once per scenario. Keep it thin, with no side effects such as inserting rows.
 - `ato.mocks().stopAll()` stops every mock in the JVM, including mocks of other scenarios running on other threads. With `threads > 1`, stop only the mocks the scenario started, by `id`.
-- Mocks send `Connection: close` on responses their scenarios produce, so a scenario can stop a fixed-port mock, start it again on the same port, and call it with the same HTTP client. Setting `karate.mockKeepAlive: true` removes this and a same-port restart can then fail with `NoHttpResponseException`, because the client reuses a pooled connection to the stopped listener. A `Connection` header set by the mock feature is kept. The 404 for an unmatched request, `karate.proceed()` responses, CORS preflights and 500s for failed mock scenarios do not get the header.
-- `karate.mockStopMode`: `fast` (default) returns when the port refuses connections and can be bound again, for at most 70 seconds. `wait` returns after Karate shuts the server down and also releases outbound clients such as those used by `karate.proceed()`. If the port is still held after the wait, `stop` throws and the mock is dropped from the registry.
-- On Linux, ato binds a non-listening placeholder socket to each fixed mock port at first use and keeps it until the process exits. It prevents the kernel from handing the port to an outbound connection as a local port. The placeholder exists only after the first start on that port, so in CI keep fixed mock ports outside `net.ipv4.ip_local_port_range` or reserve them (`docker run --sysctl net.ipv4.ip_local_reserved_ports=<ports>`).
+- Mocks send `Connection: close` and close the channel after flush on all non-1xx responses (including 200, 404, 500, CORS preflight and `karate.proceed()`, while passing `100 Continue` through untouched), so a scenario can stop a fixed-port mock, start it again on the same port, and call it with the same HTTP client without `NoHttpResponseException` or `Connection reset` noise. A `Connection` header set by the mock feature is kept. Setting `karate.mockKeepAlive: true` restores keep-alive.
+- `karate.mockStopMode`: `fast` (default) closes the listener and active channels immediately on a shared Netty `EventLoopGroup` and returns once the port refuses connections and can be bound again, for at most 70 seconds. `wait` also waits for in-flight handler tasks to finish and releases outbound clients such as those used by `karate.proceed()`. If the port is still held after the wait, `stop` throws and the mock is dropped from the registry.
+- On Linux, ato binds a non-listening `SO_REUSEADDR` placeholder socket to each fixed mock port and keeps it until the process exits so the kernel never hands the port to an outbound connection. Configure `karate.mockPorts: [...]` to pre-reserve fixed mock ports at startup before DB pools or apps open outbound connections (and in CI also keep fixed mock ports outside `net.ipv4.ip_local_port_range` or pass `--sysctl net.ipv4.ip_local_reserved_ports=<ports>`).
+- Karate HTTP clients share a process-wide connection pool (`PooledHttpClientFactory`) across scenarios with isolated per-scenario cookies, timeouts and redirects; `karate.backupReportDir` defaults to `false`, and `karate.captureStepLogs` defaults to `false` when HTML, Cucumber JSON and JUnit XML reports are all disabled.
 - Fixed mock and app ports are shared by everything in one network namespace. Run each parallel worker in its own container, or give each its own ports.
 - Exit code is 0 only when all scenarios pass, no app crashed during the run, and `--write-timings` succeeded. A shard with no features prints `[engine] shard k/n has no features to run` and exits 0. Invalid `--threads`, shard and worker-database errors print `[engine:error]` and exit 1.
 - On SIGTERM or SIGINT ato stops every started app's process tree and every mock within 20 seconds, then exits. Apps get a grace of at most 2 seconds then, whatever `stopGraceSeconds` says. ato records an app's child processes at each health check, so a child started after the last check can survive its parent.
 - Relative paths in the config (`initSql`, `envFile`, `workingDir`) and in CLI flags (`--timings`, `--write-timings`, feature paths) resolve against the process working directory, not the config file or `karate.workingDir`. The runner image starts in `/app`, so pass `-w /work` or use absolute paths. Timings keys are relative to the same directory.
 - Output directories get a suffix so parallel runs do not overwrite each other: `<outputDir>/shard-2-of-4`, `<outputDir>/worker-3`, `<outputDir>/shard-2-of-4-worker-3`.
-- The CLI sets `io.netty.eventLoopThreads=2` unless already set, because every mock gets its own Netty worker group sized at twice the processor count. Override with `JAVA_OPTS="-Dio.netty.eventLoopThreads=N"`. `-XX:ActiveProcessorCount=2` in `JAVA_OPTS` lowers JVM thread counts further, but it also limits the scheduler that runs parallel features, so it is opt-in.
+- The CLI sets `io.netty.eventLoopThreads=2` unless already set, sizing the single shared daemon Netty worker group used by all mocks. Override with `JAVA_OPTS="-Dio.netty.eventLoopThreads=N"`. `-XX:ActiveProcessorCount=2` in `JAVA_OPTS` lowers JVM thread counts further, but it also limits the scheduler that runs parallel features, so it is opt-in.
 
 ## Commands
 
@@ -229,7 +233,7 @@ java -jar api-test-orchestrator.jar --config ato.yml --shard 2/4 \
   --timings timings.json --write-timings timings-2.json --threads 4 features/
 ```
 
-- Features are assigned longest first to the shard with the least total so far. A feature missing from `--timings` counts as the median of the known durations, or 1 second if there are none. Every runner computes the same split.
+- Features are assigned longest first to the shard with the least total so far. A feature missing from `--timings` is weighted by file byte size (calibrated against known timings when present). Every runner computes the same split.
 - `--timings` is a JSON object of path to seconds, relative to the working directory: `{"features/a.feature": 12.5}`. `--write-timings` merges the durations of the features that ran into a file. Merge the shard files for the next run with `jq -S -s add timings-*.json > timings.json`.
 
 CI matrix:
@@ -252,9 +256,8 @@ MySQL per worker: follow "One MySQL per Worker" in `README.md`. It starts a prim
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `mock server port N still in use after 70000ms` | the kernel gave the fixed port to an outbound connection as a local port, and holds it about 60 seconds | keep fixed mock ports out of `net.ipv4.ip_local_port_range` or reserve them; the placeholder protects only after the first start |
+| `mock server port N still in use after 70000ms` | the kernel gave the fixed port to an outbound connection as a local port, and holds it about 60 seconds | add the port to `karate.mockPorts` so ato reserves it before apps/DB start, keep fixed mock ports out of `net.ipv4.ip_local_port_range`, or pass `--sysctl net.ipv4.ip_local_reserved_ports=<ports>` |
 | `NoHttpResponseException` when a mock restarts on the same port | `karate.mockKeepAlive: true` makes the client reuse a pooled connection to the stopped listener | remove `mockKeepAlive` (default false) |
-| `Connection reset` pipeline error line after a mock response | default `Connection: close` seen by Karate's own client | harmless; `mockKeepAlive: true` hides it but brings back the restart problem |
 | `Another process is using <name>_w<n>` | that worker number is held by a running process | use a different `--worker`, or wait for the other process to end |
 | Config seems ignored, `[engine:warn] --config ... overrides preset` | `ATO_CONFIG` or `-Dato.config` points to a different file; `--config` wins | remove the preset or pass the file you intend |
 | Features see defaults and no database | Karate started without this CLI and without `ato.config` or `ATO_CONFIG` | set one of them |
@@ -265,4 +268,4 @@ MySQL per worker: follow "One MySQL per Worker" in `README.md`. It starts a prim
 | `app '<name>' has no dbEnv` | `--worker` with an app that does not map its database keys | add `dbEnv` for every key that holds a database name |
 | Two workers still collide on data | a key not in `dbEnv`, a hardcoded JDBC URL in a feature, or server-wide SQL | map the key, use `ato.db(...)`, or switch to MySQL per worker |
 | `--shard needs feature files on disk, but got classpath:...` | classpath paths cannot be listed | pass file or directory paths |
-| Many threads with many mocks | Netty worker groups per mock | keep the default cap of 2 or set `-Dio.netty.eventLoopThreads` in `JAVA_OPTS` |
+| Many threads with many mocks | high `io.netty.eventLoopThreads` override | keep the default shared-group cap of 2 or tune `-Dio.netty.eventLoopThreads` in `JAVA_OPTS` |
