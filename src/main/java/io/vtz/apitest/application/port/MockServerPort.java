@@ -3,6 +3,7 @@ package io.vtz.apitest.application.port;
 import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
 
+import java.util.Collection;
 import java.util.List;
 
 public interface MockServerPort {
@@ -13,6 +14,9 @@ public interface MockServerPort {
     void stopAll();
 
     List<RunningMockServer> runningServers();
+
+    default void reservePorts(Collection<Integer> ports) {
+    }
 
     default void setVariable(int port, String key, Object value) {
     }

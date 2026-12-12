@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -26,6 +27,21 @@ class ApiTestOrchestratorTest {
             assertEquals(port, replacement.port());
             assertEquals(1, second.mocks().runningServers().size());
             assertEquals(replacement.id(), second.mocks().runningServers().getFirst().id());
+        }
+    }
+
+    @Test
+    void preReservesConfiguredMockPortsSoFixedPortCanStartCleanly() throws IOException {
+        int port = availablePort();
+        String feature = Path.of("src/test/resources/mock/simple-mock.feature").toAbsolutePath().toString();
+        FrameworkConfig config = new FrameworkConfig();
+        config.karate.mockPorts = List.of(port);
+
+        try (ApiTestOrchestrator orchestrator = new ApiTestOrchestrator(config)) {
+            RunningMockServer started = orchestrator.mocks().start(Map.of("feature", feature, "port", port));
+
+            assertEquals(port, started.port());
+            assertEquals(1, orchestrator.mocks().runningServers().size());
         }
     }
 

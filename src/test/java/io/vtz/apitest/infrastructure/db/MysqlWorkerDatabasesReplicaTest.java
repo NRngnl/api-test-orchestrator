@@ -3,12 +3,27 @@ package io.vtz.apitest.infrastructure.db;
 import io.vtz.apitest.domain.db.DatabaseTarget;
 import org.junit.jupiter.api.Test;
 
+import java.util.Properties;
+
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MysqlWorkerDatabasesReplicaTest {
+    @Test
+    void connectionPropertiesEnableMultiQueriesLocalSessionStateAndDisableTimeStats() {
+        Properties props = MysqlWorkerDatabases.connectionProperties(
+                new DatabaseTarget("jdbc:mysql://127.0.0.1:3306/", "setup", "secret"));
+
+        assertEquals("true", props.getProperty("allowMultiQueries"));
+        assertEquals("true", props.getProperty("useLocalSessionState"));
+        assertEquals("false", props.getProperty("maintainTimeStats"));
+        assertEquals("setup", props.getProperty("user"));
+        assertEquals("secret", props.getProperty("password"));
+    }
+
     @Test
     void withoutAReplicaNothingIsWaitedForAndNoConnectionIsOpened() {
         assertDoesNotThrow(() -> new MysqlWorkerDatabases(null, null).awaitReplica());

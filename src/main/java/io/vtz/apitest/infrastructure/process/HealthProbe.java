@@ -17,10 +17,7 @@ public class HealthProbe implements HealthProbePort {
     private static final int TCP_CONNECT_TIMEOUT_MILLIS = 500;
     private static final int FIRST_UNHEALTHY_STATUS = 500;
 
-    private final HttpClient client = HttpClient.newBuilder()
-            .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(ATTEMPT_TIMEOUT)
-            .build();
+    private volatile HttpClient client;
 
     @Override
     public boolean isHealthy(HealthCheck check) {
@@ -28,6 +25,26 @@ public class HealthProbe implements HealthProbePort {
             case TCP -> canConnect(check.url());
             case HTTP -> answersBelow500(check.url());
         };
+    }
+
+    boolean hasHttpClient() {
+        return client != null;
+    }
+
+    private HttpClient httpClient() {
+        HttpClient existing = client;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (client == null) {
+                client = HttpClient.newBuilder()
+                        .version(HttpClient.Version.HTTP_1_1)
+                        .connectTimeout(ATTEMPT_TIMEOUT)
+                        .build();
+            }
+            return client;
+        }
     }
 
     static boolean canConnect(URI url) {
@@ -43,7 +60,7 @@ public class HealthProbe implements HealthProbePort {
     private boolean answersBelow500(URI url) {
         HttpRequest request = HttpRequest.newBuilder(url).timeout(ATTEMPT_TIMEOUT).GET().build();
         try {
-            return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode() < FIRST_UNHEALTHY_STATUS;
+            return httpClient().send(request, HttpResponse.BodyHandlers.discarding()).statusCode() < FIRST_UNHEALTHY_STATUS;
         } catch (IOException | RuntimeException e) {
             return false;
         } catch (InterruptedException e) {

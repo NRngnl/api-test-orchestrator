@@ -13,9 +13,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 final class ManagedApp {
+    static final long INITIAL_BACKOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(25);
+
     private final AppSpec spec;
     private final ApiProcessPort process;
     private final LogTail tail = new LogTail();
@@ -52,20 +55,28 @@ final class ManagedApp {
     boolean awaitHealthy(HealthProbePort probe, BooleanSupplier aborted) {
         HealthCheck health = spec.health();
         long deadline = System.nanoTime() + health.timeout().toNanos();
+        long maxIntervalNanos = health.interval().toNanos();
+        long pauseNanos = Math.min(INITIAL_BACKOFF_NANOS, maxIntervalNanos);
         while (!aborted.getAsBoolean()) {
             failIfExited();
             if (probe.isHealthy(health)) {
                 failIfExited();
                 return true;
             }
-            if (System.nanoTime() >= deadline) {
+            long remainingNanos = deadline - System.nanoTime();
+            if (remainingNanos <= 0) {
                 throw new AppStartException(spec.name(), "failed to become ready: " + health.url());
             }
-            if (!pause(health)) {
+            if (!pause(Math.min(remainingNanos, pauseNanos))) {
                 return false;
             }
+            pauseNanos = nextPauseNanos(pauseNanos, maxIntervalNanos);
         }
         return false;
+    }
+
+    static long nextPauseNanos(long currentPauseNanos, long maxIntervalNanos) {
+        return currentPauseNanos >= maxIntervalNanos / 2 ? maxIntervalNanos : currentPauseNanos * 2;
     }
 
     int stop(Duration grace) {
@@ -89,9 +100,9 @@ final class ManagedApp {
                 "exited with code " + code.getAsInt() + " before it became ready, " + output);
     }
 
-    private static boolean pause(HealthCheck health) {
+    private static boolean pause(long nanos) {
         try {
-            Thread.sleep(health.interval());
+            Thread.sleep(Duration.ofNanos(nanos));
             return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

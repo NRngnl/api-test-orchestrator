@@ -72,6 +72,21 @@ class HealthProbeTest {
         assertFalse(probe.isHealthy(check(HealthCheck.Kind.TCP, URI.create("http://127.0.0.1:" + port + "/"))));
     }
 
+    @Test
+    void httpClientIsCreatedLazilyOnlyOnFirstHttpProbe() throws IOException {
+        HealthProbe lazy = new HealthProbe();
+        assertFalse(lazy.hasHttpClient());
+
+        try (ServerSocket listening = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            int port = listening.getLocalPort();
+            assertTrue(lazy.isHealthy(check(HealthCheck.Kind.TCP, URI.create("http://127.0.0.1:" + port + "/"))));
+        }
+        assertFalse(lazy.hasHttpClient());
+
+        assertTrue(lazy.isHealthy(http("/status/200")));
+        assertTrue(lazy.hasHttpClient());
+    }
+
     private HealthCheck http(String path) {
         return check(HealthCheck.Kind.HTTP, URI.create("http://127.0.0.1:" + server.getAddress().getPort() + path));
     }

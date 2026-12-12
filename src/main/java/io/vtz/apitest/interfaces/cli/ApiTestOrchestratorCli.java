@@ -168,6 +168,7 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
                 workerDatabases.drop();
                 return 0;
             }
+            ApiTestOrchestrator.reserveProcessMockPorts(config.karate.mockPorts);
             if (names.perWorker()) {
                 if (!noApi) {
                     apps.stream().filter(app -> app.dbEnv().isEmpty()).forEach(app -> System.err.println(

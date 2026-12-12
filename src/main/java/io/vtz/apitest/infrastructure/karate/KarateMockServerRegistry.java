@@ -1,13 +1,14 @@
 package io.vtz.apitest.infrastructure.karate;
 
+import io.netty.channel.EventLoopGroup;
 import io.vtz.apitest.application.port.MockServerPort;
 import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
 import io.vtz.apitest.domain.mock.StopMode;
-import io.karatelabs.core.MockServer;
 
 import java.net.BindException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,6 +18,8 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class KarateMockServerRegistry implements MockServerPort {
+    private static final int MAX_FIXED_PORT_BIND_ATTEMPTS = 3;
+
     private final Map<String, Entry> servers = new LinkedHashMap<>();
     private volatile long stopAllGeneration;
     private final ConcurrentMap<Integer, ReentrantLock> portLocks = new ConcurrentHashMap<>();
@@ -32,69 +35,116 @@ public class KarateMockServerRegistry implements MockServerPort {
     }
 
     @Override
+    public void reservePorts(Collection<Integer> fixedPorts) {
+        reservations.reserveAll(fixedPorts);
+    }
+
+    @Override
     public RunningMockServer start(MockServerSpec spec) {
         if (spec.port() == 0) {
-            return bindAndRegister(spec, stopAllGeneration);
+            NettyMockServer.PreparedHandler prepared = NettyMockServer.prepare(spec);
+            long generation = stopAllGeneration;
+            return bindAndRegister(spec, prepared, generation);
         }
         ReentrantLock portLock = portLockFor(spec.port());
         portLock.lock();
         try {
             reservations.reserve(spec.port());
+            NettyMockServer.PreparedHandler prepared = NettyMockServer.prepare(spec);
             List<Entry> superseded;
             long generation;
+            NettyMockServer.LockedHandler swappedOut = null;
+            RunningMockServer hotSwapped = null;
             synchronized (this) {
-                superseded = removeServersOnFixedPort(spec.port());
-                generation = stopAllGeneration;
+                Entry existing = findEntryOnPort(spec.port());
+                if (existing != null && !existing.fixedPort()) {
+                    prepared.handler().releaseHttpClientsIfIdle();
+                    throw new IllegalStateException(
+                            "mock server port " + spec.port() + " is held by a running dynamic-port mock");
+                }
+                if (existing != null && existing.server().transportKey().equals(prepared.transportKey())) {
+                    swappedOut = existing.server().swapHandler(prepared.handler());
+                    servers.remove(existing.running().id());
+                    hotSwapped = new RunningMockServer(
+                            UUID.randomUUID().toString(),
+                            spec.feature(),
+                            existing.server().port(),
+                            existing.server().isSsl(),
+                            existing.server().url());
+                    servers.put(hotSwapped.id(), new Entry(existing.server(), hotSwapped, spec.stopMode(), true));
+                    superseded = List.of();
+                    generation = stopAllGeneration;
+                } else {
+                    superseded = removeServersOnFixedPort(spec.port());
+                    generation = stopAllGeneration;
+                }
             }
-            stopEntries(superseded);
+            if (hotSwapped != null) {
+                swappedOut.releaseHttpClientsIfIdle();
+                return hotSwapped;
+            }
+            if (!superseded.isEmpty()) {
+                stopEntries(superseded);
+            }
             ports.awaitBindable(spec.port(), () -> stopAllGeneration != generation);
-            return bindAndRegister(spec, generation);
+            reservations.reserve(spec.port());
+            return bindAndRegister(spec, prepared, generation);
         } finally {
             portLock.unlock();
         }
     }
 
-    private RunningMockServer bindAndRegister(MockServerSpec spec, long generation) {
-        Entry entry;
-        synchronized (this) {
+    private RunningMockServer bindAndRegister(
+            MockServerSpec spec, NettyMockServer.PreparedHandler prepared, long generation) {
+        int maxAttempts = spec.port() == 0 ? 1 : MAX_FIXED_PORT_BIND_ATTEMPTS;
+        NettyMockServer server = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             if (stopAllGeneration != generation) {
+                prepared.handler().releaseHttpClientsIfIdle();
                 throw new IllegalStateException(
                         "mock server start on port " + spec.port() + " aborted by a concurrent stopAll");
             }
-            MockServer server;
             try {
-                server = buildServer(spec).start();
+                server = NettyMockServer.bind(spec.port(), prepared);
+                break;
             } catch (Exception e) {
                 if (isAddressInUse(e)) {
+                    if (attempt < maxAttempts) {
+                        try {
+                            ports.awaitBindable(spec.port(), () -> stopAllGeneration != generation);
+                            reservations.reserve(spec.port());
+                            continue;
+                        } catch (RuntimeException waitError) {
+                            prepared.handler().releaseHttpClientsIfIdle();
+                            throw waitError;
+                        }
+                    }
+                    prepared.handler().releaseHttpClientsIfIdle();
                     throw new IllegalStateException(
                             "mock server port " + spec.port() + " was taken between the free-probe and the bind", e);
                 }
+                prepared.handler().releaseHttpClientsIfIdle();
                 throw e instanceof RuntimeException runtimeException
                         ? runtimeException
                         : new IllegalStateException("failed to start mock server on port " + spec.port(), e);
             }
-            RunningMockServer running = new RunningMockServer(
-                    UUID.randomUUID().toString(), spec.feature(), server.getPort(), server.isSsl(), server.getUrl());
-            entry = new Entry(server, running, spec.stopMode(), spec.port() != 0);
-            servers.put(running.id(), entry);
         }
-        if (!spec.keepAlive()) {
-            closeConnectionsAfterEachResponse(entry);
-        }
-        return entry.running();
-    }
-
-    private void closeConnectionsAfterEachResponse(Entry entry) {
-        try {
-            MockConnectionClose.apply(entry.running().port(), entry.server());
-        } catch (RuntimeException e) {
-            try {
-                stop(entry.running().id());
-            } catch (RuntimeException stopFailure) {
-                e.addSuppressed(stopFailure);
+        RunningMockServer running = new RunningMockServer(
+                UUID.randomUUID().toString(), spec.feature(), server.port(), server.isSsl(), server.url());
+        Entry entry = new Entry(server, running, spec.stopMode(), spec.port() != 0);
+        boolean aborted;
+        synchronized (this) {
+            aborted = stopAllGeneration != generation;
+            if (!aborted) {
+                servers.put(running.id(), entry);
             }
-            throw e;
         }
+        if (aborted) {
+            server.stop(StopMode.FAST);
+            throw new IllegalStateException(
+                    "mock server start on port " + spec.port() + " aborted by a concurrent stopAll");
+        }
+        return running;
     }
 
     @Override
@@ -140,16 +190,24 @@ public class KarateMockServerRegistry implements MockServerPort {
 
     @Override
     public void setVariable(int port, String key, Object value) {
-        MockServer server = serverOnPort(port);
+        NettyMockServer server = serverOnPort(port);
         if (server != null) {
-            MockRequestLock.withLock(port, server, () -> server.getHandler().getGlobals().put(key, value));
+            server.setVariable(key, value);
         }
     }
 
     @Override
     public Object getVariable(int port, String key) {
-        MockServer server = serverOnPort(port);
-        return server == null ? null : MockRequestLock.withLock(port, server, () -> server.getHandler().getVariable(key));
+        NettyMockServer server = serverOnPort(port);
+        return server == null ? null : server.getVariable(key);
+    }
+
+    EventLoopGroup workerGroup() {
+        return NettyMockServer.sharedWorkerGroup();
+    }
+
+    void closeReservations() {
+        reservations.close();
     }
 
     private void stopEntries(List<Entry> entries) {
@@ -173,15 +231,12 @@ public class KarateMockServerRegistry implements MockServerPort {
     private void stopListener(Entry entry) {
         int port = entry.running().port();
         try {
-            MockWorkerShutdown.closeListenerThenQuietWorkers(entry.server());
-            if (entry.stopMode() == StopMode.WAIT) {
-                entry.server().stopAndWait();
-            } else {
-                entry.server().stopAsync();
-                ports.awaitListenerGone(port);
-            }
+            entry.server().stop(entry.stopMode());
             if (entry.fixedPort()) {
                 reservations.reserve(port);
+            }
+            if (entry.stopMode() == StopMode.FAST) {
+                ports.awaitListenerGone(port);
             }
         } finally {
             ports.unmarkClosing(port);
@@ -193,42 +248,28 @@ public class KarateMockServerRegistry implements MockServerPort {
         return entry == null ? null : entry.running().port();
     }
 
-    synchronized MockServer serverOnPort(int port) {
-        return servers.values().stream()
-                .filter(entry -> entry.running().port() == port)
-                .findFirst()
-                .map(Entry::server)
-                .orElse(null);
+    synchronized NettyMockServer serverOnPort(int port) {
+        Entry entry = findEntryOnPort(port);
+        return entry == null ? null : entry.server();
+    }
+
+    private Entry findEntryOnPort(int port) {
+        for (Entry entry : servers.values()) {
+            if (entry.running().port() == port) {
+                return entry;
+            }
+        }
+        return null;
     }
 
     private ReentrantLock portLockFor(int port) {
         return portLocks.computeIfAbsent(port, key -> new ReentrantLock());
     }
 
-    private MockServer.Builder buildServer(MockServerSpec spec) {
-        MockServer.Builder builder = MockServer.feature(spec.feature())
-                .port(spec.port())
-                .ssl(spec.ssl())
-                .javaBridgeEnabled(spec.javaBridgeEnabled())
-                .requestExpressionsEnabled(spec.requestExpressionsEnabled())
-                .arg(spec.args());
-
-        if (spec.pathPrefix() != null && !spec.pathPrefix().isBlank()) {
-            builder.pathPrefix(spec.pathPrefix());
-        }
-        if (spec.certPath() != null && !spec.certPath().isBlank()) {
-            builder.certPath(spec.certPath());
-        }
-        if (spec.keyPath() != null && !spec.keyPath().isBlank()) {
-            builder.keyPath(spec.keyPath());
-        }
-        return builder;
-    }
-
     private List<Entry> removeServersOnFixedPort(int port) {
         List<Entry> removed = new ArrayList<>();
         for (Entry entry : List.copyOf(servers.values())) {
-            if (entry.running().port() == port) {
+            if (entry.fixedPort() && entry.running().port() == port) {
                 servers.remove(entry.running().id());
                 ports.markClosing(port);
                 removed.add(entry);
@@ -246,6 +287,6 @@ public class KarateMockServerRegistry implements MockServerPort {
         return false;
     }
 
-    private record Entry(MockServer server, RunningMockServer running, StopMode stopMode, boolean fixedPort) {
+    private record Entry(NettyMockServer server, RunningMockServer running, StopMode stopMode, boolean fixedPort) {
     }
 }

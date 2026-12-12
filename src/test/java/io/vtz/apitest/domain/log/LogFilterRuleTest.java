@@ -23,6 +23,16 @@ class LogFilterRuleTest {
         assertFalse(rule.includes(event(LogLevel.ERROR, "other failure")));
     }
 
+    @Test
+    void matchesLevelDirectlyWhenNoRegexFiltersAreConfigured() {
+        LogFilterRule rule = new LogFilterRule(LogLevel.WARN, List.of(), List.of());
+
+        assertTrue(rule.includes(event(LogLevel.WARN, null)));
+        assertTrue(rule.includes(event(LogLevel.ERROR, "err")));
+        assertFalse(rule.includes(event(LogLevel.INFO, "info")));
+        assertFalse(rule.includes(null));
+    }
+
     private static LogEvent event(LogLevel level, String raw) {
         return new LogEvent(Instant.now(), level, raw, raw, true, null, null, null, null, null, null, null);
     }

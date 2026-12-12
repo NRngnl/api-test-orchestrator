@@ -34,8 +34,9 @@ final class ConsoleAppEvents implements AppEventsPort {
 
     @Override
     public void stdout(String app, LogEvent event) {
-        correlator(app).accept(event);
-        if (!failedOnly && filterRule.includes(event)) {
+        if (failedOnly) {
+            correlator(app).accept(event);
+        } else if (filterRule.includes(event)) {
             System.out.println(formatter.line("[" + app + "] ", event));
         }
     }

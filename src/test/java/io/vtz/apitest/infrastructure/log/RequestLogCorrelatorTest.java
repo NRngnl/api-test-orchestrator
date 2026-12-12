@@ -37,6 +37,25 @@ class RequestLogCorrelatorTest {
         assertEquals(2, correlator.findByFailureUrl("http://localhost:1323/api/v1/test?id=1").orElseThrow().size());
     }
 
+    @Test
+    void evictsOldestRequestAndPrunesStaleUrisWhenBounded() {
+        RequestLogCorrelator correlator = new RequestLogCorrelator(2);
+        correlator.accept(event("REQUEST", "req-1", "/one", 200));
+        correlator.accept(event("REQUEST", "req-2", "/two", 200));
+        correlator.accept(event("REQUEST", "req-3", "/shared", 200));
+
+        assertTrue(correlator.findByFailureUrl("http://localhost:1323/one").isEmpty());
+        assertEquals(1, correlator.findByFailureUrl("http://localhost:1323/two").orElseThrow().size());
+        assertEquals(1, correlator.findByFailureUrl("http://localhost:1323/shared").orElseThrow().size());
+
+        correlator.accept(event("REQUEST", "req-4", "/shared", 500));
+        correlator.accept(event("REQUEST", "req-5", "/five", 200));
+
+        assertTrue(correlator.findByFailureUrl("http://localhost:1323/two").isEmpty());
+        assertEquals("req-4", correlator.findByFailureUrl("http://localhost:1323/shared").orElseThrow().getFirst().requestId());
+        assertEquals("req-5", correlator.lastRequestLogs().getFirst().requestId());
+    }
+
     private static LogEvent event(String message, String requestId, String uri, Integer status) {
         return new LogEvent(
                 Instant.now(),

@@ -13,9 +13,9 @@ import java.util.regex.Pattern;
 
 public class FrameworkConfigLoader {
     private static final Pattern VARIABLE = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)}");
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+    private static final ObjectMapper YAML_MAPPER = new ObjectMapper(new YAMLFactory());
 
-    private final ObjectMapper jsonMapper = new ObjectMapper();
-    private final ObjectMapper yamlMapper = new ObjectMapper(new YAMLFactory());
     private final Map<String, String> variables;
 
     public FrameworkConfigLoader() {
@@ -37,10 +37,10 @@ public class FrameworkConfigLoader {
             String fileName = path.getFileName().toString().toLowerCase();
             String content = substituteVariables(Files.readString(path));
             if (fileName.endsWith(".yml") || fileName.endsWith(".yaml")) {
-                return yamlMapper.readValue(content, FrameworkConfig.class);
+                return YAML_MAPPER.readValue(content, FrameworkConfig.class);
             }
             if (fileName.endsWith(".json")) {
-                return jsonMapper.readValue(content, FrameworkConfig.class);
+                return JSON_MAPPER.readValue(content, FrameworkConfig.class);
             }
             if (fileName.endsWith(".toml")) {
                 return new Toml().read(content).to(FrameworkConfig.class);

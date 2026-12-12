@@ -14,6 +14,9 @@ public final class ParallelFalseTagScanner {
     }
 
     public static List<Integer> lineNumbers(String featureText) {
+        if (featureText == null || !featureText.contains(IGNORED_TAG)) {
+            return List.of();
+        }
         List<Integer> lineNumbers = new ArrayList<>();
         String openDelimiter = null;
         int lineNumber = 0;

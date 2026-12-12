@@ -12,32 +12,55 @@ final class SqlQualifierRewriter {
     }
 
     static String replaceQualifiers(String sql, Map<String, String> replacements) {
-        if (replacements.isEmpty()) {
+        if (replacements.isEmpty() || sql.indexOf('.') < 0) {
             return sql;
         }
-        StringBuilder result = new StringBuilder(sql.length());
-        for (SqlScanner.Token token : SqlScanner.scan(sql)) {
-            String name = token.identifier(sql);
-            String replacement = name == null || !isQualifier(sql, token) ? null : replacements.get(name);
-            if (replacement == null) {
-                result.append(sql, token.start(), token.end());
-            } else {
-                result.append(token.kind() == SqlScanner.Kind.WORD ? replacement : Sql.quote(replacement));
+        StringBuilder[] result = {null};
+        int[] copiedUpTo = {0};
+        SqlScanner.scan(sql, (kind, start, end) -> {
+            if ((kind == SqlScanner.Kind.WORD || kind == SqlScanner.Kind.QUOTED_IDENTIFIER)
+                    && isQualifier(sql, start, end)) {
+                String name = SqlScanner.identifier(sql, kind, start, end);
+                String replacement = name == null ? null : replacements.get(name);
+                if (replacement != null) {
+                    if (result[0] == null) {
+                        result[0] = new StringBuilder(sql.length() + 16);
+                    }
+                    result[0].append(sql, copiedUpTo[0], start);
+                    result[0].append(kind == SqlScanner.Kind.WORD ? replacement : Sql.quote(replacement));
+                    copiedUpTo[0] = end;
+                }
             }
+            return true;
+        });
+        if (result[0] == null) {
+            return sql;
         }
-        return result.toString();
+        result[0].append(sql, copiedUpTo[0], sql.length());
+        return result[0].toString();
     }
 
     static boolean mentionsAny(String sql, Collection<String> names) {
-        return SqlScanner.scan(sql).stream().anyMatch(token -> {
-            String name = token.identifier(sql);
-            return name != null && names.contains(name);
+        if (names.isEmpty()) {
+            return false;
+        }
+        boolean[] found = {false};
+        SqlScanner.scan(sql, (kind, start, end) -> {
+            if (kind == SqlScanner.Kind.WORD || kind == SqlScanner.Kind.QUOTED_IDENTIFIER) {
+                String name = SqlScanner.identifier(sql, kind, start, end);
+                if (name != null && names.contains(name)) {
+                    found[0] = true;
+                    return false;
+                }
+            }
+            return true;
         });
+        return found[0];
     }
 
-    private static boolean isQualifier(String sql, SqlScanner.Token token) {
-        boolean followedByDot = token.end() < sql.length() && sql.charAt(token.end()) == '.';
-        boolean afterDot = token.start() > 0 && sql.charAt(token.start() - 1) == '.';
+    private static boolean isQualifier(String sql, int start, int end) {
+        boolean followedByDot = end < sql.length() && sql.charAt(end) == '.';
+        boolean afterDot = start > 0 && sql.charAt(start - 1) == '.';
         return followedByDot && !afterDot;
     }
 }

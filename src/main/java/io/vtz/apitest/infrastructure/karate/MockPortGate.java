@@ -13,7 +13,7 @@ class MockPortGate {
     private static final long DEFAULT_WAIT_CAP_MILLIS = 70_000;
     private static final long FAST_POLL_MILLIS = 10;
     private static final long FAST_POLL_WINDOW_MILLIS = 2_000;
-    private static final long SLOW_POLL_MILLIS = 500;
+    private static final long SLOW_POLL_MILLIS = 100;
 
     private final Map<Integer, Integer> closingPorts = new ConcurrentHashMap<>();
     private final long waitCapMillis;

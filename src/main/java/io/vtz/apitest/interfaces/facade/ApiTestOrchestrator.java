@@ -6,6 +6,7 @@ import io.vtz.apitest.application.service.DateFactory;
 import io.vtz.apitest.application.service.DotenvParser;
 import io.vtz.apitest.application.service.FixtureRowPreparer;
 import io.vtz.apitest.application.service.IdentifierFactory;
+import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.db.DatabaseNames;
 import io.vtz.apitest.domain.db.DatabaseTarget;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
@@ -17,8 +18,10 @@ import io.vtz.apitest.infrastructure.process.ProcessCommandRunner;
 import io.vtz.apitest.interfaces.cli.ApiLogFormatter;
 
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -50,14 +53,16 @@ public class ApiTestOrchestrator implements AutoCloseable {
         this.identifierFactory = new IdentifierFactory();
         this.databaseFacades = createDatabaseFacades(config, databaseNames, identifierFactory);
         this.mockServerFacade = new MockServerFacade(PROCESS_MOCK_SERVERS, config.toMockStopMode(), config.toMockKeepAlive());
+        PROCESS_MOCK_SERVERS.reservePorts(config.karate.mockPorts);
         this.dateFactory = new DateFactory();
         this.checksumService = new ChecksumService();
+        List<AppSpec> appSpecs = config.toAppSpecs();
         this.processFacade = new ProcessFacade(
                 new ProcessCommandRunner(),
                 new DotenvParser(),
                 new ApiLogFormatter(config.logging),
                 effective -> config.toChildDatabaseEnv(databaseNames, effective));
-        this.appsFacade = new AppsFacade(config::toAppSpecs);
+        this.appsFacade = new AppsFacade(() -> appSpecs);
         this.featureBridge = new FeatureBridge(
                 databaseFacades,
                 config.defaultDatabaseName(),
@@ -66,6 +71,10 @@ public class ApiTestOrchestrator implements AutoCloseable {
                 identifierFactory,
                 checksumService,
                 processFacade);
+    }
+
+    public static void reserveProcessMockPorts(Collection<Integer> ports) {
+        PROCESS_MOCK_SERVERS.reservePorts(ports);
     }
 
     public static void stopProcessMockServers() {

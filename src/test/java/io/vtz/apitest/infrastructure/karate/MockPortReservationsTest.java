@@ -69,4 +69,16 @@ class MockPortReservationsTest {
     void portZeroIsNeverReserved() {
         assertFalse(new MockPortReservations().reserve(0));
     }
+
+    @Test
+    void closeReleasesReservedPlaceholders() throws IOException {
+        int port = TestPorts.available();
+        MockPortReservations reservations = new MockPortReservations();
+        assertTrue(reservations.reserve(port));
+        assertFalse(TestPorts.canBindWithoutReuse(port));
+
+        reservations.close();
+
+        assertTrue(TestPorts.canBindWithoutReuse(port));
+    }
 }

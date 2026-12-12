@@ -14,6 +14,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -107,6 +108,27 @@ class KarateMockServerRegistryReservationTest {
         assertThrows(RuntimeException.class, () -> registry.start(missingFeature));
 
         assertFalse(TestPorts.canBindWithoutReuse(port));
+        registry.closeReservations();
+    }
+
+    @Test
+    void reservePortsPreReservesFixedPortsBeforeFirstStartAndAllowsMockBinding() throws IOException {
+        int first = TestPorts.available();
+        int second = TestPorts.available();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            registry.reservePorts(List.of(first, second));
+
+            assertFalse(TestPorts.canBindWithoutReuse(first));
+            assertFalse(TestPorts.canBindWithoutReuse(second));
+            assertTrue(MockPortProbe.isConnectRefused(first));
+            assertEquals(first, registry.start(spec(first)).port());
+        } finally {
+            registry.stopAll();
+            registry.closeReservations();
+        }
+        assertTrue(TestPorts.canBindWithoutReuse(first));
+        assertTrue(TestPorts.canBindWithoutReuse(second));
     }
 
     private static final class ReleasingForeignSocketOnBindWait extends MockPortGate {

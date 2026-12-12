@@ -51,6 +51,25 @@ class MockPortProbeTest {
     }
 
     @Test
+    void detectsActiveListenerBoundOnlyToIpv6Loopback() throws IOException {
+        int port = TestPorts.available();
+        ServerSocket ipv6Listener;
+        try {
+            ipv6Listener = new ServerSocket();
+            ipv6Listener.bind(new InetSocketAddress("::1", port));
+        } catch (IOException ipv6Unavailable) {
+            assumeTrue(false, "IPv6 loopback unavailable: " + ipv6Unavailable.getMessage());
+            return;
+        }
+        try (ipv6Listener) {
+            assertTrue(MockPortProbe.hasActiveListener(port));
+            assertFalse(MockPortProbe.isConnectRefused(port));
+        }
+        assertFalse(MockPortProbe.hasActiveListener(port));
+        assertTrue(MockPortProbe.isConnectRefused(port));
+    }
+
+    @Test
     @EnabledOnOs(OS.LINUX)
     void aSelfConnectedProbeLeavesNoTimeWaitSocketOnThePort() throws IOException {
         int port = TestPorts.available();

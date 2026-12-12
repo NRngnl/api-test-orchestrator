@@ -1,34 +1,30 @@
 package io.vtz.apitest.infrastructure.db;
 
-import java.util.ArrayList;
-import java.util.List;
-
 final class SqlScanner {
     enum Kind { WORD, QUOTED_IDENTIFIER, STRING, COMMENT, WHITESPACE, OTHER }
 
-    record Token(Kind kind, int start, int end) {
-        String text(String sql) {
-            return sql.substring(start, end);
-        }
-
-        String identifier(String sql) {
-            if (kind == Kind.WORD) {
-                return text(sql);
-            }
-            boolean closed = end - 1 > start && sql.charAt(end - 1) == '`';
-            return kind == Kind.QUOTED_IDENTIFIER && closed
-                    ? sql.substring(start + 1, end - 1).replace("``", "`")
-                    : null;
-        }
+    @FunctionalInterface
+    interface TokenConsumer {
+        boolean accept(Kind kind, int start, int end);
     }
 
     private SqlScanner() {
     }
 
-    static List<Token> scan(String sql) {
-        List<Token> tokens = new ArrayList<>();
+    static String identifier(String sql, Kind kind, int start, int end) {
+        if (kind == Kind.WORD) {
+            return sql.substring(start, end);
+        }
+        boolean closed = end - 1 > start && sql.charAt(end - 1) == '`';
+        return kind == Kind.QUOTED_IDENTIFIER && closed
+                ? sql.substring(start + 1, end - 1).replace("``", "`")
+                : null;
+    }
+
+    static void scan(String sql, TokenConsumer consumer) {
+        int length = sql.length();
         int i = 0;
-        while (i < sql.length()) {
+        while (i < length) {
             char c = sql.charAt(i);
             Kind kind;
             int end;
@@ -41,21 +37,34 @@ final class SqlScanner {
             } else if (startsLineComment(sql, i)) {
                 kind = Kind.COMMENT;
                 end = endOfLine(sql, i);
-            } else if (sql.startsWith("/*", i)) {
+            } else if (c == '/' && i + 1 < length && sql.charAt(i + 1) == '*') {
                 int close = sql.indexOf("*/", i + 2);
                 kind = Kind.COMMENT;
-                end = close < 0 ? sql.length() : close + 2;
+                end = close < 0 ? length : close + 2;
             } else if (isWordChar(c)) {
                 kind = Kind.WORD;
                 end = endOfWord(sql, i);
+            } else if (Character.isWhitespace(c)) {
+                kind = Kind.WHITESPACE;
+                end = endOfWhitespace(sql, i);
             } else {
-                kind = Character.isWhitespace(c) ? Kind.WHITESPACE : Kind.OTHER;
+                kind = Kind.OTHER;
                 end = i + 1;
             }
-            tokens.add(new Token(kind, i, end));
+            if (!consumer.accept(kind, i, end)) {
+                return;
+            }
             i = end;
         }
-        return tokens;
+    }
+
+    private static int endOfWhitespace(String sql, int start) {
+        int length = sql.length();
+        int i = start + 1;
+        while (i < length && Character.isWhitespace(sql.charAt(i))) {
+            i++;
+        }
+        return i;
     }
 
     private static int endOfString(String sql, int start, char quote) {

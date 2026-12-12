@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 class SqlQualifierRewriterTest {
     private static String rewrite(String sql) {
@@ -87,5 +88,14 @@ class SqlQualifierRewriterTest {
         assertEquals(true, SqlQualifierRewriter.mentionsAny("INSERT INTO orders . audit VALUES (1)", List.of("orders")));
         assertEquals(true, SqlQualifierRewriter.mentionsAny("SELECT `orders`.t", List.of("orders")));
         assertEquals(false, SqlQualifierRewriter.mentionsAny("SELECT 'orders.t' -- orders.t\n/* orders */, orders_w3.t", List.of("orders")));
+    }
+
+    @Test
+    void returnsSameStringInstanceWhenSqlHasNoDotOrNoMatchingQualifier() {
+        String noDot = "SELECT id, name FROM orders WHERE id = 1";
+        String dotWithoutMatch = "SELECT t.id FROM other.items t WHERE t.status = 'orders.t'";
+
+        assertSame(noDot, rewrite(noDot));
+        assertSame(dotWithoutMatch, rewrite(dotWithoutMatch));
     }
 }

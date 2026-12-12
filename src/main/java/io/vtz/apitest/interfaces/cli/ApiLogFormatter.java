@@ -3,34 +3,17 @@ package io.vtz.apitest.interfaces.cli;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vtz.apitest.domain.log.LogEvent;
+import io.vtz.apitest.domain.log.LogLevel;
 import io.vtz.apitest.domain.log.LogType;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 
+import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
 
-/**
- * Colors API JSON log lines for the console.
- *
- * <p>Each structured line is tinted with the configured per-log-type base color, falling back to
- * the per-level palette when no type color is configured. On top of that, key/pattern values are
- * highlighted with the configured {@code logging.jsonLogHighlightColors} palette. This mirrors a
- * reference log-classification/coloring implementation.
- *
- * <p><b>Leak safety.</b> Untrusted log content is stripped of control characters before output,
- * so an escape sequence embedded in the log text cannot inject color/formatting into the
- * operator's terminal. Every highlight we add is self-contained ({@code color + token + RESET +
- * base}) and each colored line ends with {@code RESET}, so our own colors cannot bleed past a
- * token or past the end of the line.
- *
- * <p><b>Type coverage.</b> Only {@code API_SQL} and {@code API_REQUEST} carry intra-line key
- * highlights. {@code API_ERROR}, {@code API_BODY_DUMP} and {@code API_GENERAL} render with their
- * configured base tint only; this keeps colors configurable instead of hard-coded per type.
- */
 public final class ApiLogFormatter {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    /** Control Sequence Introducer: ESC + '[' built from the char code to avoid raw ESC bytes in source. */
     private static final String CSI = ((char) 27) + "[";
     private static final String RESET = CSI + "0m";
     private static final String BOLD = CSI + "1m";
@@ -59,10 +42,23 @@ public final class ApiLogFormatter {
             Map.entry("BRIGHT_CYAN", CSI + "96m"),
             Map.entry("BRIGHT_WHITE", CSI + "97m"));
 
-    private final FrameworkConfig.Logging logging;
+    private final boolean colors;
+    private final Map<LogType, String> typeBaseColors;
+    private final Map<LogLevel, String> levelBaseColors;
+    private final String sqlHighlightColor;
+    private final String rowsHighlightColor;
+    private final String statusOkHighlightColor;
+    private final String statusErrorHighlightColor;
 
     public ApiLogFormatter(FrameworkConfig.Logging logging) {
-        this.logging = logging == null ? new FrameworkConfig.Logging() : logging;
+        FrameworkConfig.Logging effective = logging == null ? new FrameworkConfig.Logging() : logging;
+        this.colors = effective.colors;
+        this.typeBaseColors = resolveTypeColors(effective.jsonLogTypeColors);
+        this.levelBaseColors = resolveLevelColors(effective.jsonLogColors);
+        this.sqlHighlightColor = resolveStyle(effective.jsonLogHighlightColors, SQL_HIGHLIGHT);
+        this.rowsHighlightColor = resolveStyle(effective.jsonLogHighlightColors, ROWS_HIGHLIGHT);
+        this.statusOkHighlightColor = resolveStyle(effective.jsonLogHighlightColors, STATUS_OK_HIGHLIGHT);
+        this.statusErrorHighlightColor = resolveStyle(effective.jsonLogHighlightColors, STATUS_ERROR_HIGHLIGHT);
     }
 
     String apiLine(LogEvent event) {
@@ -73,11 +69,6 @@ public final class ApiLogFormatter {
         return format("  ", event);
     }
 
-    /**
-     * Renders a log line with a caller-supplied prefix (e.g. {@code "[batch] "}), applying the same
-     * structured-JSON coloring as {@link #apiLine(LogEvent)}. Lets non-API processes stream their
-     * output through the identical formatter under a custom label.
-     */
     public String line(String prefix, LogEvent event) {
         return format(prefix == null ? "" : prefix, event);
     }
@@ -93,11 +84,6 @@ public final class ApiLogFormatter {
         return base + prefix + highlighted + RESET;
     }
 
-    /**
-     * Removes C0 control characters (except tab) from untrusted log content so that an escape
-     * sequence embedded in the log text cannot inject color/formatting into the operator's
-     * terminal. Applied before any of our own control codes are added.
-     */
     private static String sanitize(String text) {
         StringBuilder cleaned = null;
         for (int i = 0; i < text.length(); i++) {
@@ -113,21 +99,14 @@ public final class ApiLogFormatter {
     }
 
     private String baseColor(LogEvent event, LogType type) {
-        if (!logging.colors || event == null || !event.structured()) {
+        if (!colors || event == null || !event.structured()) {
             return null;
         }
-        String configured = configuredValue(logging.jsonLogTypeColors, type == null ? null : type.name());
-        if (configured == null && type != null) {
-            configured = configuredValue(logging.jsonLogTypeColors, typeKey(type));
+        String style = type == null ? null : typeBaseColors.get(type);
+        if (style != null) {
+            return style;
         }
-        if (configured == null) {
-            configured = configuredValue(logging.jsonLogColors, event.level().name());
-        }
-        if (configured == null) {
-            configured = configuredValue(logging.jsonLogColors, event.level().name().toLowerCase(Locale.ROOT));
-        }
-
-        return toAnsiStyle(configured);
+        return event.level() == null ? null : levelBaseColors.get(event.level());
     }
 
     private String highlight(String body, LogType type, LogEvent event, String base) {
@@ -138,25 +117,13 @@ public final class ApiLogFormatter {
         };
     }
 
-    /**
-     * Highlights the SQL query value. The token is anchored to the {@code "sql":} key and matched
-     * against the JSON-encoded form of the value, so a value that also appears elsewhere (e.g. in
-     * {@code msg}) is not mistakenly highlighted and escaped/multi-line SQL still matches the raw
-     * wire text.
-     */
     private String highlightSql(String body, LogEvent event, String base) {
         String sql = event.sql();
-        if (sql == null || sql.isBlank()) {
+        if (sql == null || sql.isBlank() || sqlHighlightColor == null) {
             return body;
         }
-        String color = highlightColor(SQL_HIGHLIGHT);
-        if (color == null) {
-            return body;
-        }
-        String encoded;
-        try {
-            encoded = MAPPER.writeValueAsString(sql); // JSON string literal incl. surrounding quotes + escapes
-        } catch (JsonProcessingException e) {
+        String encoded = encodeJsonString(sql);
+        if (encoded == null) {
             return body;
         }
         String keyToken = "\"sql\":";
@@ -164,21 +131,38 @@ public final class ApiLogFormatter {
         if (keyIndex < 0) {
             return body;
         }
-        int valueStart = keyIndex + keyToken.length() + 1; // skip the opening quote
-        int valueLength = encoded.length() - 2;             // drop the surrounding quotes
-        return wrap(body, valueStart, valueLength, color, base);
+        int valueStart = keyIndex + keyToken.length() + 1;
+        int valueLength = encoded.length() - 2;
+        return wrap(body, valueStart, valueLength, sqlHighlightColor, base);
+    }
+
+    private static String encodeJsonString(String value) {
+        if (!needsJsonEscape(value)) {
+            return "\"" + value + "\"";
+        }
+        try {
+            return MAPPER.writeValueAsString(value);
+        } catch (JsonProcessingException e) {
+            return null;
+        }
+    }
+
+    private static boolean needsJsonEscape(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '"' || c == '\\' || c < 0x20) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String highlightRows(String body, LogEvent event, String base) {
         Long rows = event.rowsAffected();
-        if (rows == null) {
+        if (rows == null || rowsHighlightColor == null) {
             return body;
         }
-        String color = highlightColor(ROWS_HIGHLIGHT);
-        if (color == null) {
-            return body;
-        }
-        return highlightNumber(body, "rows_affected", Long.toString(rows), color, base);
+        return highlightNumber(body, "rows_affected", Long.toString(rows), rowsHighlightColor, base);
     }
 
     private String highlightStatus(String body, LogEvent event, String base) {
@@ -186,24 +170,13 @@ public final class ApiLogFormatter {
         if (status == null) {
             return body;
         }
-        String color = highlightColor(
-                status >= STATUS_ERROR_THRESHOLD ? STATUS_ERROR_HIGHLIGHT : STATUS_OK_HIGHLIGHT);
+        String color = status >= STATUS_ERROR_THRESHOLD ? statusErrorHighlightColor : statusOkHighlightColor;
         if (color == null) {
             return body;
         }
         return highlightNumber(body, "status", Integer.toString(status), color, base);
     }
 
-    private String highlightColor(String key) {
-        String configured = configuredValue(logging.jsonLogHighlightColors, key);
-        return toAnsiStyle(configured);
-    }
-
-    /**
-     * Highlights a numeric field value located by its {@code "key":} anchor, tolerating optional
-     * whitespace after the colon. Returns {@code body} unchanged when the field or the exact value
-     * is not found.
-     */
     private static String highlightNumber(String body, String key, String value, String color, String base) {
         String keyToken = "\"" + key + "\":";
         int keyIndex = body.indexOf(keyToken);
@@ -220,15 +193,45 @@ public final class ApiLogFormatter {
         return wrap(body, valueStart, value.length(), color, base);
     }
 
-    /**
-     * Wraps {@code body[start, start+length)} in {@code color}, then restores {@code base} so the
-     * highlight color cannot leak past the value and the rest of the line keeps its base tint.
-     */
     private static String wrap(String body, int start, int length, String color, String base) {
         int end = start + length;
         return body.substring(0, start)
                 + color + body.substring(start, end) + RESET + base
                 + body.substring(end);
+    }
+
+    private static Map<LogType, String> resolveTypeColors(Map<String, String> configuredTypes) {
+        Map<LogType, String> resolved = new EnumMap<>(LogType.class);
+        for (LogType type : LogType.values()) {
+            String configured = configuredValue(configuredTypes, type.name());
+            if (configured == null) {
+                configured = configuredValue(configuredTypes, typeKey(type));
+            }
+            String style = toAnsiStyle(configured);
+            if (style != null) {
+                resolved.put(type, style);
+            }
+        }
+        return resolved;
+    }
+
+    private static Map<LogLevel, String> resolveLevelColors(Map<String, String> configuredLevels) {
+        Map<LogLevel, String> resolved = new EnumMap<>(LogLevel.class);
+        for (LogLevel level : LogLevel.values()) {
+            String configured = configuredValue(configuredLevels, level.name());
+            if (configured == null) {
+                configured = configuredValue(configuredLevels, level.name().toLowerCase(Locale.ROOT));
+            }
+            String style = toAnsiStyle(configured);
+            if (style != null) {
+                resolved.put(level, style);
+            }
+        }
+        return resolved;
+    }
+
+    private static String resolveStyle(Map<String, String> values, String key) {
+        return toAnsiStyle(configuredValue(values, key));
     }
 
     private static String toAnsiStyle(String configured) {

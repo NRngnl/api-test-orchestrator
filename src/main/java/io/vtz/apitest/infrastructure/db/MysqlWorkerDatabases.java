@@ -47,6 +47,7 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
         String workerName = names.physical(database.name());
         requireWorkerName(workerName);
         String lock = "ato:" + database.name();
+        String template = names.template(database.name());
         try {
             holdWorker(workerName);
             try (Connection lockSession = open()) {
@@ -54,13 +55,28 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
                     throw new IllegalStateException(
                             "Timed out after " + TEMPLATE_LOCK_TIMEOUT_SECONDS + " s waiting for lock " + lock);
                 }
+                boolean lockHeld = true;
+                boolean shareHeld = false;
                 try {
-                    TemplateLoader.ensureCurrent(this::open, database, names);
+                    TemplateLoader.ensureCurrent(lockSession, this::open, database, names);
+                    lockSession.setAutoCommit(false);
+                    Sql.rows(lockSession,
+                            "SELECT source_hash FROM " + TemplateLoader.RECORDS
+                                    + " WHERE template_name = ? LOCK IN SHARE MODE",
+                            template);
+                    shareHeld = true;
+                    release(lockSession, lock);
+                    lockHeld = false;
                     try (Connection session = open()) {
-                        SchemaCloner.clone(session, names.template(database.name()), workerName, names.physicalByTemplate());
+                        SchemaCloner.clone(session, template, workerName, names.physicalByTemplate());
                     }
                 } finally {
-                    release(lockSession, lock);
+                    if (shareHeld) {
+                        commitQuietly(lockSession);
+                    }
+                    if (lockHeld) {
+                        releaseQuietly(lockSession, lock);
+                    }
                 }
             }
         } catch (SQLException e) {
@@ -142,15 +158,21 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
     }
 
     private static Connection open(DatabaseTarget target) throws SQLException {
+        return DriverManager.getConnection(target.jdbcUrl(), connectionProperties(target));
+    }
+
+    static Properties connectionProperties(DatabaseTarget target) {
         Properties properties = new Properties();
         properties.setProperty("allowMultiQueries", "true");
+        properties.setProperty("useLocalSessionState", "true");
+        properties.setProperty("maintainTimeStats", "false");
         if (target.username() != null) {
             properties.setProperty("user", target.username());
         }
         if (target.password() != null) {
             properties.setProperty("password", target.password());
         }
-        return DriverManager.getConnection(target.jdbcUrl(), properties);
+        return properties;
     }
 
     private static boolean acquire(Connection connection, String lock, int timeoutSeconds) throws SQLException {
@@ -159,6 +181,22 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
 
     private static void release(Connection connection, String lock) throws SQLException {
         Sql.rows(connection, "SELECT RELEASE_LOCK(?)", lock);
+    }
+
+    private static void releaseQuietly(Connection connection, String lock) {
+        try {
+            release(connection, lock);
+        } catch (SQLException e) {
+            System.err.println("[engine:warn] could not release template lock " + lock + ": " + e.getMessage());
+        }
+    }
+
+    private static void commitQuietly(Connection connection) {
+        try {
+            connection.commit();
+        } catch (SQLException e) {
+            System.err.println("[engine:warn] could not release template share lock: " + e.getMessage());
+        }
     }
 
     private static String workerLockName(String workerName) {

@@ -7,6 +7,7 @@ import io.vtz.apitest.domain.mock.StopMode;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
@@ -101,10 +102,26 @@ class MockServerFacadeTest {
         assertFalse(port.lastSpec.keepAlive());
     }
 
+    @Test
+    void reservePortsDelegatesToPort() {
+        RecordingMockServerPort port = new RecordingMockServerPort();
+        MockServerFacade facade = new MockServerFacade(port);
+
+        facade.reservePorts(List.of(39990, 39991));
+
+        assertEquals(List.of(39990, 39991), port.reservedPorts);
+    }
+
     private static class RecordingMockServerPort implements MockServerPort {
         private MockServerSpec lastSpec;
         private List<RunningMockServer> runningServers = List.of();
         private final List<String> events = new ArrayList<>();
+        private final List<Integer> reservedPorts = new ArrayList<>();
+
+        @Override
+        public void reservePorts(Collection<Integer> ports) {
+            reservedPorts.addAll(ports);
+        }
 
         @Override
         public RunningMockServer start(MockServerSpec spec) {

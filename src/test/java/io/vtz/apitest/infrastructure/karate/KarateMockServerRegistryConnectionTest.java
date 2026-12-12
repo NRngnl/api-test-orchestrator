@@ -18,11 +18,14 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -124,6 +127,87 @@ class KarateMockServerRegistryConnectionTest {
             registry.start(spec(SIMPLE, port, true));
 
             assertThrows(IOException.class, () -> status(client, port));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void unmatched404ResponseCarriesConnectionCloseByDefault() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(SIMPLE, availablePort(), false));
+
+            HttpResponse<String> response = get(running.port(), "/missing");
+
+            assertEquals(404, response.statusCode());
+            assertEquals(List.of("close"), response.headers().allValues("Connection"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void failingScenario500ResponseCarriesConnectionCloseByDefault(@TempDir Path tempDir) throws Exception {
+        Path failing = Files.writeString(tempDir.resolve("fail-mock.feature"), """
+                Feature: failing mock
+                Scenario: pathMatches('/boom')
+                * eval karate.fail('boom')
+                """);
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer running = registry.start(spec(failing.toString(), availablePort(), false));
+
+            HttpResponse<String> response = get(running.port(), "/boom");
+
+            assertEquals(500, response.statusCode());
+            assertEquals(List.of("close"), response.headers().allValues("Connection"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void corsPreflightResponseCarriesConnectionCloseByDefault() throws Exception {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+            RunningMockServer running = registry.start(spec(SIMPLE, availablePort(), false));
+            HttpRequest preflight = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + running.port() + "/health"))
+                    .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                    .header("Origin", "http://example.com")
+                    .header("Access-Control-Request-Method", "GET")
+                    .build();
+
+            HttpResponse<String> response = client.send(preflight, HttpResponse.BodyHandlers.ofString());
+
+            assertEquals(200, response.statusCode());
+            assertEquals(List.of("close"), response.headers().allValues("Connection"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void expect100ContinuePostSucceedsAndClosesFinalResponse(@TempDir Path tempDir) throws Exception {
+        Path echo = Files.writeString(tempDir.resolve("echo-mock.feature"), """
+                Feature: echo mock
+                Scenario: pathMatches('/echo') && methodIs('post')
+                * def response = { received: '#(request.payload)' }
+                """);
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+            RunningMockServer running = registry.start(spec(echo.toString(), availablePort(), false));
+            HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + running.port() + "/echo"))
+                    .expectContinue(true)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"payload\":\"hello-100-continue\"}"))
+                    .build();
+
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+            assertEquals(200, response.statusCode());
+            assertTrue(response.body().contains("hello-100-continue"));
+            assertEquals(List.of("close"), response.headers().allValues("Connection"));
         } finally {
             registry.stopAll();
         }

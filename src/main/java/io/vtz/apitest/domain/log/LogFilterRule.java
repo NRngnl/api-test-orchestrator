@@ -17,6 +17,9 @@ public record LogFilterRule(LogLevel minimumLevel, List<Pattern> include, List<P
         if (!minimumLevel.allows(event.level())) {
             return false;
         }
+        if (include.isEmpty() && exclude.isEmpty()) {
+            return true;
+        }
         String searchable = event.searchableText();
         if (exclude.stream().anyMatch(pattern -> pattern.matcher(searchable).find())) {
             return false;

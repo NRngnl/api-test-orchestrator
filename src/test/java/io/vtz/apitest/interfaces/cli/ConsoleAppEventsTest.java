@@ -1,0 +1,90 @@
+package io.vtz.apitest.interfaces.cli;
+
+import io.vtz.apitest.application.service.FakeApps;
+import io.vtz.apitest.domain.log.LogEvent;
+import io.vtz.apitest.domain.log.LogFilterRule;
+import io.vtz.apitest.domain.log.LogLevel;
+import io.vtz.apitest.infrastructure.config.FrameworkConfig;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ConsoleAppEventsTest {
+    private PrintStream savedOut;
+    private ByteArrayOutputStream out;
+
+    @BeforeEach
+    void captureOut() {
+        savedOut = System.out;
+        out = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(out, true, StandardCharsets.UTF_8));
+    }
+
+    @AfterEach
+    void restoreOut() {
+        System.setOut(savedOut);
+    }
+
+    @Test
+    void streamsLiveWithoutRetainingCorrelatedLogsWhenFailedOnlyIsFalse() {
+        ConsoleAppEvents events = events(false);
+
+        events.stdout("api", event("req-1", "REQUEST", "/orders"));
+        String live = out.toString(StandardCharsets.UTF_8);
+        out.reset();
+        events.printLatestRequestLogs(List.of(FakeApps.app("api")));
+
+        assertTrue(live.contains("[api] REQUEST"));
+        assertEquals("[api] latest request logs:\n", out.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void buffersAndPrintsLatestRequestLogsWhenFailedOnlyIsTrue() {
+        ConsoleAppEvents events = events(true);
+
+        events.stdout("api", event("req-1", "REQUEST", "/orders"));
+        events.stdout("api", event("req-2", "REQUEST", "/billing"));
+        assertEquals("", out.toString(StandardCharsets.UTF_8));
+
+        events.printLatestRequestLogs(List.of(FakeApps.app("api")));
+        String dumped = out.toString(StandardCharsets.UTF_8);
+
+        assertFalse(dumped.contains("/orders"));
+        assertTrue(dumped.contains("  REQUEST /billing"));
+    }
+
+    private static ConsoleAppEvents events(boolean failedOnly) {
+        FrameworkConfig.Logging logging = new FrameworkConfig.Logging();
+        logging.colors = false;
+        return new ConsoleAppEvents(
+                new LogFilterRule(LogLevel.ALL, List.of(), List.of()),
+                new ApiLogFormatter(logging),
+                failedOnly);
+    }
+
+    private static LogEvent event(String requestId, String message, String uri) {
+        return new LogEvent(
+                Instant.now(),
+                LogLevel.INFO,
+                message,
+                message + " " + uri,
+                true,
+                requestId,
+                uri,
+                "GET",
+                200,
+                null,
+                null,
+                null);
+    }
+}

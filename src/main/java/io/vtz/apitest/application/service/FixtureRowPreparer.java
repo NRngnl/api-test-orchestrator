@@ -17,14 +17,32 @@ public class FixtureRowPreparer {
     }
 
     public Map<String, Object> prepare(String table, Map<String, Object> row, List<String> ignoreKeys) {
-        Map<String, Object> values = new LinkedHashMap<>();
-        values.putAll(policy.generatedValuesFor(table, stringFactory));
-        values.putAll(policy.defaultsFor(table));
-        if (row != null) {
+        Map<String, Object> defaults = policy.defaults();
+        Map<String, Object> perTable = policy.tableDefaults().get(table);
+        int estimatedSize = defaults.size()
+                + (perTable == null ? 0 : perTable.size())
+                + (row == null ? 0 : row.size())
+                + policy.generatedStringColumns().size();
+        Map<String, Object> values = LinkedHashMap.newLinkedHashMap(estimatedSize);
+        for (Map.Entry<String, FixturePolicy.GeneratedStringColumn> entry : policy.generatedStringColumns().entrySet()) {
+            FixturePolicy.GeneratedStringColumn generated = entry.getValue();
+            if (generated.tables().contains(table)) {
+                values.put(entry.getKey(), stringFactory.apply(generated.length()));
+            }
+        }
+        if (!defaults.isEmpty()) {
+            values.putAll(defaults);
+        }
+        if (perTable != null && !perTable.isEmpty()) {
+            values.putAll(perTable);
+        }
+        if (row != null && !row.isEmpty()) {
             values.putAll(row);
         }
-        if (ignoreKeys != null) {
-            ignoreKeys.forEach(values::remove);
+        if (ignoreKeys != null && !ignoreKeys.isEmpty()) {
+            for (String key : ignoreKeys) {
+                values.remove(key);
+            }
         }
         return values;
     }

@@ -5,6 +5,7 @@ import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.RunningMockServer;
 import io.vtz.apitest.domain.mock.StopMode;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 
@@ -54,6 +55,10 @@ public class MockServerFacade {
 
     public List<RunningMockServer> runningServers() {
         return mockServers.runningServers();
+    }
+
+    public void reservePorts(Collection<Integer> ports) {
+        mockServers.reservePorts(ports);
     }
 
     public void setVariable(int port, String key, Object value) {

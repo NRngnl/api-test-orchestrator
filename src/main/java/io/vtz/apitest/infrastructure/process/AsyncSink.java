@@ -11,9 +11,10 @@ import java.util.function.Consumer;
 final class AsyncSink<T> implements AutoCloseable {
     private static final Duration DRAIN_TIMEOUT = Duration.ofSeconds(2);
     private static final int QUEUE_CAPACITY = 8_192;
+    private static final Object POISON = new Object();
 
     private final Consumer<T> consumer;
-    private final BlockingQueue<T> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
+    private final BlockingQueue<Object> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
     private final AtomicBoolean closed = new AtomicBoolean();
     private final CountDownLatch drained = new CountDownLatch(1);
     private final Thread worker;
@@ -30,7 +31,6 @@ final class AsyncSink<T> implements AutoCloseable {
 
     void accept(T item) {
         if (consumer != null && item != null && !closed.get()) {
-            // Live streaming is best-effort; callers keep their authoritative output separately.
             queue.offer(item);
         }
     }
@@ -38,13 +38,16 @@ final class AsyncSink<T> implements AutoCloseable {
     private void drain() {
         try {
             while (!closed.get() || !queue.isEmpty()) {
-                T item = queue.poll(100, TimeUnit.MILLISECONDS);
-                if (item != null) {
-                    try {
-                        consumer.accept(item);
-                    } catch (RuntimeException ignored) {
-                        // Keep pipe-drain isolation even if a display/log sink fails.
+                Object item = queue.take();
+                if (item == POISON) {
+                    if (queue.isEmpty()) {
+                        break;
                     }
+                    continue;
+                }
+                try {
+                    consumer.accept(cast(item));
+                } catch (RuntimeException ignored) {
                 }
             }
         } catch (InterruptedException e) {
@@ -54,19 +57,23 @@ final class AsyncSink<T> implements AutoCloseable {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private T cast(Object item) {
+        return (T) item;
+    }
+
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
+        if (!closed.compareAndSet(false, true) || worker == null) {
             return;
         }
+        queue.offer(POISON);
         try {
-            if (!drained.await(DRAIN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS) && worker != null) {
+            if (!drained.await(DRAIN_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
                 worker.interrupt();
             }
         } catch (InterruptedException e) {
-            if (worker != null) {
-                worker.interrupt();
-            }
+            worker.interrupt();
             Thread.currentThread().interrupt();
         }
     }

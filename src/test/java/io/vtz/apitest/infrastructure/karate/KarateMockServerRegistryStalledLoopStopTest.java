@@ -40,8 +40,8 @@ class KarateMockServerRegistryStalledLoopStopTest {
         CountDownLatch resume = new CountDownLatch(1);
         try (Socket client = new Socket()) {
             RunningMockServer running = registry.start(spec(port));
-            EventLoopGroup workers = MockWorkerShutdown.workerGroupOf(registry.serverOnPort(port));
-            assertNotNull(workers, "the Karate worker group is unavailable");
+            EventLoopGroup workers = registry.workerGroup();
+            assertNotNull(workers, "the mock worker group is unavailable");
             stallEveryWorker(workers, resume);
 
             client.connect(new InetSocketAddress("127.0.0.1", port));

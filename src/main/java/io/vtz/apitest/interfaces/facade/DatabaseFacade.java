@@ -58,14 +58,21 @@ public class DatabaseFacade implements AutoCloseable {
     }
 
     private static Map<String, Object> rowWithGeneratedKeys(InsertResult result) {
-        Map<String, Object> values = new LinkedHashMap<>(result.row());
         Map<String, Object> generatedKeys = result.generatedKeys();
-        generatedKeys.keySet().stream()
-                .filter(key -> !"id".equals(key))
-                .forEach(values::remove);
+        Map<String, Object> row = result.row();
+        Map<String, Object> values = LinkedHashMap.newLinkedHashMap(row.size() + 1);
+        values.putAll(row);
+        if (generatedKeys.isEmpty()) {
+            return values;
+        }
+        for (String key : generatedKeys.keySet()) {
+            if (!"id".equals(key)) {
+                values.remove(key);
+            }
+        }
         if (generatedKeys.containsKey("id")) {
             values.put("id", generatedKeys.get("id"));
-        } else if (!values.containsKey("id") && !generatedKeys.isEmpty()) {
+        } else if (!values.containsKey("id")) {
             values.put("id", generatedKeys.values().iterator().next());
         }
         return values;

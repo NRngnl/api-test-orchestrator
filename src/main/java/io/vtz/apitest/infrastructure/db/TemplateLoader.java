@@ -8,6 +8,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 final class TemplateLoader {
     @FunctionalInterface
@@ -15,60 +16,134 @@ final class TemplateLoader {
         Connection open() throws SQLException;
     }
 
-    private static final String RECORDS = Sql.quote(DatabaseNames.META_DATABASE) + ".`templates`";
+    static final String RECORDS = Sql.quote(DatabaseNames.META_DATABASE) + ".`templates`";
+
+    private static final int NO_SUCH_TABLE = 1146;
+    private static final int UNKNOWN_DATABASE = 1049;
+    private static final int RELOAD_LOCK_WAIT_TIMEOUT_SECONDS = 600;
+
+    private record LoadedFile(String name, String content, boolean mayMutateSession) {
+    }
 
     private TemplateLoader() {
     }
 
     static void ensureCurrent(Sessions sessions, LogicalDatabase database, DatabaseNames names) throws SQLException {
-        SqlSources sources = SqlSources.resolve(database.initSql());
         try (Connection connection = sessions.open()) {
-            ensureCurrent(connection, sessions, sources, database, names);
+            ensureCurrent(connection, sessions, database, names);
         }
+    }
+
+    static void ensureCurrent(Connection connection, Sessions sessions, LogicalDatabase database, DatabaseNames names)
+            throws SQLException {
+        SqlSources sources = SqlSources.resolve(database.initSql());
+        ensureCurrent(connection, sessions, sources, database, names);
     }
 
     private static void ensureCurrent(
             Connection connection, Sessions sessions, SqlSources sources, LogicalDatabase database, DatabaseNames names)
             throws SQLException {
         String template = names.template(database.name());
-        ensureRecords(connection);
         String hash = sources.hash(names.logical());
-        List<String> recorded = Sql.firstColumn(connection,
-                "SELECT source_hash FROM " + RECORDS + " WHERE template_name = ?", template);
+        List<String> recorded = recordedHash(connection, template);
         boolean loaded = !Sql.rows(connection,
                 "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", template).isEmpty();
         if (loaded && recorded.equals(List.of(hash))) {
             return;
         }
+        List<LoadedFile> files = new ArrayList<>(sources.files().size());
         for (SqlSources.SqlFile file : sources.files()) {
-            String forbidden = InitSqlGuard.forbiddenStatement(file.content());
-            if (forbidden != null) {
+            String content = file.content();
+            InitSqlGuard.Inspection inspection = InitSqlGuard.inspect(content);
+            if (inspection.forbiddenStatement() != null) {
                 throw new SQLException("Cannot load " + file.name() + " into " + template + ": "
-                        + forbidden + " is not allowed in initSql");
+                        + inspection.forbiddenStatement() + " is not allowed in initSql");
             }
+            files.add(new LoadedFile(file.name(), content, inspection.mayMutateSession()));
         }
+        Sql.execute(connection, "SET SESSION innodb_lock_wait_timeout = " + RELOAD_LOCK_WAIT_TIMEOUT_SECONDS);
         Sql.update(connection, "DELETE FROM " + RECORDS + " WHERE template_name = ?", template);
         Sql.execute(connection, "SET SESSION FOREIGN_KEY_CHECKS = 0");
         Sql.execute(connection, "DROP DATABASE IF EXISTS " + Sql.quote(template));
         Sql.execute(connection, "CREATE DATABASE " + Sql.quote(template));
-        for (SqlSources.SqlFile file : sources.files()) {
-            load(sessions, file, template, names);
-        }
+        loadFiles(sessions, files, template, names.templateByLogical());
         requireNoLogicalReferences(connection, template, names.logical());
         Sql.update(connection, "INSERT INTO " + RECORDS + " (template_name, source_hash) VALUES (?, ?)", template, hash);
     }
 
-    private static void load(Sessions sessions, SqlSources.SqlFile file, String template, DatabaseNames names)
+    private static List<String> recordedHash(Connection connection, String template) throws SQLException {
+        try {
+            return Sql.firstColumn(connection,
+                    "SELECT source_hash FROM " + RECORDS + " WHERE template_name = ?", template);
+        } catch (SQLException e) {
+            if (!isMissingRecords(e)) {
+                throw e;
+            }
+            ensureRecords(connection);
+            return List.of();
+        }
+    }
+
+    private static boolean isMissingRecords(SQLException e) {
+        return e.getErrorCode() == NO_SUCH_TABLE
+                || e.getErrorCode() == UNKNOWN_DATABASE
+                || "42S02".equals(e.getSQLState());
+    }
+
+    private static void loadFiles(
+            Sessions sessions, List<LoadedFile> files, String template, Map<String, String> templateByLogical)
+            throws SQLException {
+        Connection shared = null;
+        String lastSharedFile = null;
+        try {
+            for (LoadedFile file : files) {
+                String rewritten = SqlQualifierRewriter.replaceQualifiers(file.content(), templateByLogical);
+                if (file.mayMutateSession()) {
+                    loadIsolated(sessions, file.name(), rewritten, template);
+                } else {
+                    try {
+                        if (shared == null) {
+                            shared = sessions.open();
+                            shared.setCatalog(template);
+                        }
+                        Sql.execute(shared, rewritten);
+                        lastSharedFile = file.name();
+                    } catch (SQLException e) {
+                        throw new SQLException(
+                                "Failed to load " + file.name() + " into " + template + ": " + e.getMessage(), e);
+                    }
+                }
+            }
+            if (shared != null) {
+                try {
+                    verifyCurrentDatabase(shared, template);
+                } catch (SQLException e) {
+                    throw new SQLException(
+                            "Failed to load " + lastSharedFile + " into " + template + ": " + e.getMessage(), e);
+                }
+            }
+        } finally {
+            if (shared != null) {
+                shared.close();
+            }
+        }
+    }
+
+    private static void loadIsolated(Sessions sessions, String fileName, String rewritten, String template)
             throws SQLException {
         try (Connection session = sessions.open()) {
             session.setCatalog(template);
-            Sql.execute(session, SqlQualifierRewriter.replaceQualifiers(file.content(), names.templateByLogical()));
-            String current = Sql.firstColumn(session, "SELECT DATABASE()").getFirst();
-            if (!template.equals(current)) {
-                throw new SQLException("the file changed the current database to " + current);
-            }
+            Sql.execute(session, rewritten);
+            verifyCurrentDatabase(session, template);
         } catch (SQLException e) {
-            throw new SQLException("Failed to load " + file.name() + " into " + template + ": " + e.getMessage(), e);
+            throw new SQLException("Failed to load " + fileName + " into " + template + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static void verifyCurrentDatabase(Connection session, String template) throws SQLException {
+        String current = Sql.firstColumn(session, "SELECT DATABASE()").getFirst();
+        if (!template.equals(current)) {
+            throw new SQLException("the file changed the current database to " + current);
         }
     }
 

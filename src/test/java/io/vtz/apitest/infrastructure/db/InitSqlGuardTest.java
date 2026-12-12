@@ -3,7 +3,9 @@ package io.vtz.apitest.infrastructure.db;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class InitSqlGuardTest {
     @Test
@@ -47,5 +49,15 @@ class InitSqlGuardTest {
     @Test
     void doesNotMistakeTablesOrIndexesNamedLikeKeywordsForThem() {
         assertNull(InitSqlGuard.forbiddenStatement("CREATE TABLE `use` (id INT); CREATE TABLE schema_info (id INT);"));
+    }
+
+    @Test
+    void detectsStatementsAndVersionCommentsThatMayMutateSessionState() {
+        assertTrue(InitSqlGuard.inspect("SET SESSION sql_mode = 'ANSI_QUOTES'; CREATE TABLE t (id INT);").mayMutateSession());
+        assertTrue(InitSqlGuard.inspect("CREATE TABLE a (id INT); /*!50000 SET @x = 1 */;").mayMutateSession());
+        assertTrue(InitSqlGuard.inspect("CREATE TEMPORARY TABLE tmp (id INT);").mayMutateSession());
+        assertFalse(InitSqlGuard.inspect(
+                "CREATE TABLE t (id INT); INSERT INTO t VALUES (1); CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.id = NEW.id;")
+                .mayMutateSession());
     }
 }

@@ -33,11 +33,20 @@ if truthy "${ATO_MOCK_SSL_GENERATE:-false}"; then
 fi
 
 if truthy "${ATO_TRUST_MOCK_SSL_CERT:-true}" && [ -n "$cert_path" ] && [ -s "$cert_path" ]; then
-  cp "$cert_path" /etc/pki/ca-trust/source/anchors/ato-mock.crt
-  update-ca-trust extract
+  anchor_path="/etc/pki/ca-trust/source/anchors/ato-mock.crt"
+  cert_sha="$(sha256sum "$cert_path")"
+  anchor_sha="$(sha256sum "$anchor_path" 2>/dev/null || true)"
+  if [ "${cert_sha%% *}" != "${anchor_sha%% *}" ]; then
+    cp "$cert_path" "$anchor_path"
+    update-ca-trust extract
+  fi
 fi
 
-# shellcheck disable=SC2086
-exec java ${JAVA_OPTS:-} \
+java_opts=()
+if [ -n "${JAVA_OPTS:-}" ]; then
+  read -r -a java_opts <<< "${JAVA_OPTS}"
+fi
+
+exec java "${java_opts[@]+"${java_opts[@]}"}" \
   -cp "${ATO_CLASSPATH:-/app/api-test-orchestrator.jar:/app/lib/*:/mocks:/shareutils:/app}" \
   io.vtz.apitest.interfaces.cli.ApiTestOrchestratorCli "$@"

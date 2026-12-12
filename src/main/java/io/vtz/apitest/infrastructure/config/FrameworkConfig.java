@@ -87,7 +87,9 @@ public class FrameworkConfig {
                 karate.outputCucumberJson,
                 karate.outputJunitXml,
                 karate.consoleLevel,
-                karate.systemProperties);
+                karate.systemProperties,
+                karate.backupReportDir,
+                karate.captureStepLogs);
     }
 
     public DatabaseTarget toDatabaseTarget() {
@@ -237,12 +239,15 @@ public class FrameworkConfig {
         public String configDir;
         public String outputDir = "target/karate-reports";
         public int threads = 1;
+        public List<Integer> mockPorts = new ArrayList<>();
         public String mockStopMode = "fast";
         public boolean mockKeepAlive;
         public boolean outputHtml = true;
         public boolean outputJsonLines = true;
         public boolean outputCucumberJson;
         public boolean outputJunitXml;
+        public boolean backupReportDir;
+        public Boolean captureStepLogs;
         public String consoleLevel = "info";
         public List<String> defaultPaths = new ArrayList<>(List.of("src/test/java"));
         public List<String> tags = new ArrayList<>();

@@ -7,8 +7,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,6 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -129,6 +138,146 @@ class KarateMockServerRegistryTest {
         assertTrue(timeWaitSockets.getAsInt() > 0, "the closed connection left no TIME_WAIT socket on the port");
         assertFalse(MockPortProbe.hasActiveListener(port),
                 "TIME_WAIT must not be misclassified as an active listener");
+    }
+
+    @Test
+    void fixedPortSupersedeHotSwapsHandlerInPlaceWithoutClosingKeepAliveConnection(@TempDir Path tempDir) throws Exception {
+        Path firstFeature = Files.writeString(tempDir.resolve("first.feature"), """
+                Feature: first
+                Scenario: pathMatches('/version')
+                * def response = { version: 'first' }
+                """);
+        Path secondFeature = Files.writeString(tempDir.resolve("second.feature"), """
+                Feature: second
+                Scenario: pathMatches('/version')
+                * def response = { version: 'second' }
+                """);
+        int port = availablePort();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer first = registry.start(new MockServerSpec(
+                    firstFeature.toString(), port, false, null, null, null, true, true, Map.of(), StopMode.FAST, true));
+            try (Socket persistent = new Socket("127.0.0.1", port)) {
+                persistent.setSoTimeout(5_000);
+                String firstBody = sendKeepAliveGet(persistent, "/version");
+                assertTrue(firstBody.contains("first"), firstBody);
+
+                RunningMockServer second = registry.start(new MockServerSpec(
+                        secondFeature.toString(), port, false, null, null, null, true, true, Map.of(), StopMode.FAST, true));
+
+                assertNotEquals(first.id(), second.id());
+                assertEquals(1, registry.runningServers().size());
+                assertEquals(second.id(), registry.runningServers().getFirst().id());
+
+                String secondBody = sendKeepAliveGet(persistent, "/version");
+                assertTrue(secondBody.contains("second"), secondBody);
+
+                registry.stop(first.id());
+                assertEquals(1, registry.runningServers().size());
+            }
+        } finally {
+            registry.stopAll();
+            registry.closeReservations();
+        }
+    }
+
+    @Test
+    void fixedPortStartDoesNotEvictRunningDynamicPortMock() {
+        String feature = Path.of("src/test/resources/mock/simple-mock.feature").toAbsolutePath().toString();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            RunningMockServer dynamic = registry.start(MockServerSpec.dynamicPort(feature, StopMode.FAST, false));
+
+            IllegalStateException error = assertThrows(
+                    IllegalStateException.class, () -> registry.start(spec(feature, dynamic.port())));
+
+            assertTrue(error.getMessage().contains("dynamic-port"), error.getMessage());
+            assertEquals(List.of(dynamic.id()), registry.runningServers().stream().map(RunningMockServer::id).toList());
+        } finally {
+            registry.stopAll();
+            registry.closeReservations();
+        }
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void startFailsFastWhenIpv6LoopbackHasActiveListener() throws IOException {
+        int port = availablePort();
+        ServerSocket ipv6Listener;
+        try {
+            ipv6Listener = new ServerSocket();
+            ipv6Listener.bind(new InetSocketAddress("::1", port));
+        } catch (IOException ipv6Unavailable) {
+            assumeTrue(false, "IPv6 loopback unavailable: " + ipv6Unavailable.getMessage());
+            return;
+        }
+        String feature = Path.of("src/test/resources/mock/simple-mock.feature").toAbsolutePath().toString();
+        KarateMockServerRegistry registry = new KarateMockServerRegistry(new MockPortGate(UNREACHABLE_WAIT_CAP_MILLIS));
+        try (ipv6Listener) {
+            IllegalStateException error =
+                    assertThrows(IllegalStateException.class, () -> registry.start(spec(feature, port)));
+
+            assertTrue(error.getMessage().contains("active listener"), error.getMessage());
+            assertEquals(0, registry.runningServers().size());
+        } finally {
+            registry.stopAll();
+            registry.closeReservations();
+        }
+    }
+
+    @Test
+    void preservesPathPrefixQueryParamsHeadersAndRequestBody(@TempDir Path tempDir) throws Exception {
+        Path feature = Files.writeString(tempDir.resolve("echo.feature"), """
+                Feature: echo
+                Scenario: pathMatches('/items') && methodIs('post')
+                * def responseHeaders = { 'X-Tag': ['one', 'two'] }
+                * def response = { query: '#(requestParams.q[0])', body: '#(request.name)', hdr: '#(requestHeaders["X-Client"][0])' }
+                """);
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try (HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
+            RunningMockServer running = registry.start(new MockServerSpec(
+                    feature.toString(), 0, false, null, null, "/api", true, true, Map.of(), StopMode.FAST, false));
+            HttpRequest request = HttpRequest.newBuilder(
+                            URI.create("http://127.0.0.1:" + running.port() + "/api/items?q=hello"))
+                    .header("Content-Type", "application/json")
+                    .header("X-Client", "ato")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"name\":\"widget\"}"))
+                    .build();
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+            assertEquals(200, response.statusCode());
+            assertTrue(response.body().contains("\"query\":\"hello\""), response.body());
+            assertTrue(response.body().contains("\"body\":\"widget\""), response.body());
+            assertTrue(response.body().contains("\"hdr\":\"ato\""), response.body());
+            assertEquals(List.of("one", "two"), response.headers().allValues("X-Tag"));
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    private static String sendKeepAliveGet(Socket socket, String path) throws IOException {
+        String request = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+        socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+        socket.getOutputStream().flush();
+        InputStream in = socket.getInputStream();
+        StringBuilder headerBuilder = new StringBuilder();
+        int prev = -1;
+        int cur;
+        while ((cur = in.read()) != -1) {
+            headerBuilder.append((char) cur);
+            if (prev == '\r' && cur == '\n' && headerBuilder.toString().endsWith("\r\n\r\n")) {
+                break;
+            }
+            prev = cur;
+        }
+        int contentLength = 0;
+        for (String line : headerBuilder.toString().split("\r\n")) {
+            if (line.toLowerCase().startsWith("content-length:")) {
+                contentLength = Integer.parseInt(line.substring("content-length:".length()).trim());
+            }
+        }
+        byte[] body = in.readNBytes(contentLength);
+        return new String(body, StandardCharsets.UTF_8);
     }
 
     private static OptionalInt awaitTimeWaitSocket(int port) throws IOException {

@@ -2,13 +2,17 @@ package io.vtz.apitest.infrastructure.config;
 
 import io.vtz.apitest.domain.db.FixturePolicy;
 import io.vtz.apitest.domain.db.DatabaseTarget;
+import io.vtz.apitest.domain.test.TestRunRequest;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FrameworkConfigTest {
@@ -60,5 +64,28 @@ class FrameworkConfigTest {
         assertEquals("primary", config.defaultDatabaseName());
         assertEquals(Map.of("tenant_id", 7), config.toFixturePolicy("primary").defaultsFor("cases"));
         assertEquals(Map.of("source", "feature"), config.toFixturePolicy("audit").defaultsFor("events"));
+    }
+
+    @Test
+    void propagatesKarateCaptureAndBackupDefaults() {
+        FrameworkConfig config = new FrameworkConfig();
+        assertEquals(List.of(), config.karate.mockPorts);
+        assertFalse(config.karate.backupReportDir);
+        assertNull(config.karate.captureStepLogs);
+
+        config.karate.outputHtml = false;
+        TestRunRequest autoOff = config.toTestRunRequest(List.of());
+        assertFalse(autoOff.backupReportDir());
+        assertFalse(autoOff.effectiveCaptureStepLogs());
+
+        config.karate.outputJunitXml = true;
+        assertTrue(config.toTestRunRequest(List.of()).effectiveCaptureStepLogs());
+
+        config.karate.outputJunitXml = false;
+        config.karate.backupReportDir = true;
+        config.karate.captureStepLogs = true;
+        TestRunRequest explicit = config.toTestRunRequest(List.of("features"));
+        assertTrue(explicit.backupReportDir());
+        assertTrue(explicit.effectiveCaptureStepLogs());
     }
 }

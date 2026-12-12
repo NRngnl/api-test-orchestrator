@@ -171,7 +171,8 @@ class KarateMockServerRegistryStopTest {
             KarateMockServerRegistry registry = new KarateMockServerRegistry(gate);
             registry.start(spec(port, StopMode.FAST));
 
-            assertThrows(IllegalStateException.class, () -> registry.start(spec(port, StopMode.FAST)));
+            assertThrows(IllegalStateException.class, () -> registry.start(
+                    new MockServerSpec(FEATURE, port, false, null, null, null, true, true, Map.of(), StopMode.FAST, true)));
 
             assertTrue(registry.runningServers().isEmpty());
             assertDoesNotThrow(registry::stopAll);
