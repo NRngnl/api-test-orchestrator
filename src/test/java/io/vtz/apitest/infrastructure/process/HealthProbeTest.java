@@ -27,8 +27,11 @@ class HealthProbeTest {
     @BeforeEach
     void startServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        for (int status : new int[]{200, 204, 301, 404, 499, 500, 503}) {
+        for (int status : new int[]{200, 204, 301, 302, 404, 499, 500, 503}) {
             server.createContext("/status/" + status, exchange -> {
+                if (status == 302) {
+                    exchange.getResponseHeaders().add("Location", "/status/500");
+                }
                 exchange.sendResponseHeaders(status, -1);
                 exchange.close();
             });
@@ -42,8 +45,8 @@ class HealthProbeTest {
     }
 
     @Test
-    void httpStatusBelow500IsHealthyIncludingNotFound() {
-        for (int status : new int[]{200, 204, 301, 404, 499}) {
+    void httpStatusBelow500IsHealthyIncludingNotFoundAndUnfollowedRedirect() {
+        for (int status : new int[]{200, 204, 301, 302, 404, 499}) {
             assertTrue(probe.isHealthy(http("/status/" + status)), "status " + status);
         }
         assertTrue(probe.isHealthy(http("/no-such-context")));
@@ -73,18 +76,19 @@ class HealthProbeTest {
     }
 
     @Test
-    void httpClientIsCreatedLazilyOnlyOnFirstHttpProbe() throws IOException {
-        HealthProbe lazy = new HealthProbe();
-        assertFalse(lazy.hasHttpClient());
+    void httpProbeDoesNotSpawnHttpClientThreads() throws IOException {
+        HealthProbe fresh = new HealthProbe();
+        assertTrue(fresh.isHealthy(http("/status/200")));
+        assertTrue(fresh.isHealthy(http("/status/302")));
+        assertTrue(fresh.isHealthy(http("/status/404")));
+        assertFalse(fresh.isHealthy(http("/status/500")));
+        URI closed = URI.create("http://127.0.0.1:" + StubHttpApp.freePort() + "/");
+        assertFalse(fresh.isHealthy(check(HealthCheck.Kind.HTTP, closed)));
 
-        try (ServerSocket listening = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            int port = listening.getLocalPort();
-            assertTrue(lazy.isHealthy(check(HealthCheck.Kind.TCP, URI.create("http://127.0.0.1:" + port + "/"))));
-        }
-        assertFalse(lazy.hasHttpClient());
-
-        assertTrue(lazy.isHealthy(http("/status/200")));
-        assertTrue(lazy.hasHttpClient());
+        boolean hasHttpClientThread = Thread.getAllStackTraces().keySet().stream()
+                .map(Thread::getName)
+                .anyMatch(name -> name.startsWith("HttpClient-"));
+        assertFalse(hasHttpClientThread, "HealthProbe must not spawn java.net.http.HttpClient threads");
     }
 
     private HealthCheck http(String path) {

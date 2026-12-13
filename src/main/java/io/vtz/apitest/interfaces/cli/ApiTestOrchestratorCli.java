@@ -9,6 +9,7 @@ import io.vtz.apitest.application.service.AppLauncher;
 import io.vtz.apitest.application.service.AppStartException;
 import io.vtz.apitest.application.service.DotenvParser;
 import io.vtz.apitest.application.service.ParallelFalseTagScanner;
+import io.vtz.apitest.application.service.WorkQueue;
 import io.vtz.apitest.application.service.WorkerDatabases;
 import io.vtz.apitest.application.usecase.RunKarateSuite;
 import io.vtz.apitest.application.usecase.SuiteOutcome;
@@ -22,6 +23,7 @@ import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.infrastructure.config.FrameworkConfigLoader;
 import io.vtz.apitest.infrastructure.db.MysqlWorkerDatabases;
 import io.vtz.apitest.infrastructure.karate.FeatureFileLocator;
+import io.vtz.apitest.infrastructure.karate.FileWorkQueue;
 import io.vtz.apitest.infrastructure.karate.KarateCoreRunner;
 import io.vtz.apitest.infrastructure.process.ApiProcessSupervisor;
 import io.vtz.apitest.infrastructure.process.HealthProbe;
@@ -84,6 +86,9 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
     @Option(names = "--shard", converter = ShardSpecConverter.class, description = "Run shard k of n (1-based) of the feature files, balanced by --timings")
     ShardSpec shard;
 
+    @Option(names = "--queue-dir", description = "Shared directory for dynamic work-stealing across parallel workers")
+    Path queueDir;
+
     @Option(names = "--timings", description = "JSON file of feature durations in seconds, used to balance --shard")
     Path timingsPath;
 
@@ -120,10 +125,15 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
             System.err.println("[engine:error] --threads must be at least 1");
             return 1;
         }
+        if (shard != null && queueDir != null) {
+            System.err.println("[engine:error] --queue-dir cannot be combined with --shard");
+            return 1;
+        }
+        Path workingDir = Path.of("").toAbsolutePath();
         if (shard != null) {
             List<String> selected;
             try {
-                selected = SuiteSplit.select(request.paths(), shard, timingsPath, Path.of("").toAbsolutePath());
+                selected = SuiteSplit.select(request.paths(), shard, timingsPath, workingDir);
             } catch (IllegalArgumentException | IOException | UncheckedIOException e) {
                 System.err.println("[engine:error] " + e.getMessage());
                 return 1;
@@ -133,6 +143,25 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
                 return 0;
             }
             request = request.withPaths(selected);
+        } else if (queueDir != null) {
+            try {
+                SuiteSplit.requireFilesystemPaths(request.paths(), "--queue-dir");
+            } catch (IllegalArgumentException e) {
+                System.err.println("[engine:error] " + e.getMessage());
+                return 1;
+            }
+        } else if (request.threads() > 1
+                && !SuiteSplit.hasClasspathPath(request.paths())
+                && !SuiteSplit.hasLineSelector(request.paths())) {
+            try {
+                List<String> ordered = SuiteSplit.orderLongestFirst(request.paths(), timingsPath, workingDir);
+                if (ordered.size() > 1) {
+                    request = request.withPaths(ordered);
+                }
+            } catch (IllegalArgumentException | IOException | UncheckedIOException e) {
+                System.err.println("[engine:error] " + e.getMessage());
+                return 1;
+            }
         }
         warnOnParallelFalseTags(request.paths());
 
@@ -163,11 +192,13 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         } else {
             System.setProperty(ApiTestOrchestrator.WORKER_PROPERTY, worker.toString());
         }
+        WorkQueue queue;
         try {
             if (dropWorkerDatabases) {
                 workerDatabases.drop();
                 return 0;
             }
+            queue = queueDir == null ? null : openWorkQueue(request);
             ApiTestOrchestrator.reserveProcessMockPorts(config.karate.mockPorts);
             if (names.perWorker()) {
                 if (!noApi) {
@@ -178,7 +209,7 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
                 workerDatabases.prepare();
                 System.out.println("[engine] worker " + worker + " databases: " + String.join(", ", names.workerDatabases()));
             }
-        } catch (IllegalStateException | IllegalArgumentException | UncheckedIOException e) {
+        } catch (IllegalStateException | IllegalArgumentException | IOException | UncheckedIOException e) {
             System.err.println("[engine:error] " + e.getMessage());
             return 1;
         }
@@ -192,7 +223,10 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
         SuiteOutcome outcome;
         Runnable unregisterMocks = shutdown.register(ApiTestOrchestrator::stopProcessMockServers);
         try {
-            outcome = suite.run(request, noApi ? List.of() : apps);
+            List<AppSpec> effectiveApps = noApi ? List.of() : apps;
+            outcome = queue != null
+                    ? suite.runQueue(request, effectiveApps, queue)
+                    : suite.run(request, effectiveApps);
         } catch (AppStartException e) {
             System.err.println("[" + e.app() + "] " + e.getMessage());
             return 1;
@@ -209,6 +243,15 @@ public class ApiTestOrchestratorCli implements Callable<Integer> {
                 "[engine:error] app '" + crash.app() + "' exited with code " + crash.exitCode() + " during the run"));
         boolean timingsWritten = recordTimings(result);
         return outcome.passed() && timingsWritten ? 0 : 1;
+    }
+
+    private WorkQueue openWorkQueue(TestRunRequest request) throws IOException {
+        Path workingDir = Path.of("").toAbsolutePath();
+        String workerId = worker == null ? null : worker.toString();
+        return FileWorkQueue.open(
+                queueDir,
+                workerId,
+                () -> SuiteSplit.orderLongestFirst(request.paths(), timingsPath, workingDir));
     }
 
     private boolean recordTimings(TestRunResult result) {

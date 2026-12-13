@@ -1,7 +1,6 @@
 package io.vtz.apitest.interfaces.cli;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import io.vtz.apitest.domain.log.LogEvent;
 import io.vtz.apitest.domain.log.LogLevel;
 import io.vtz.apitest.domain.log.LogType;
@@ -12,8 +11,6 @@ import java.util.Locale;
 import java.util.Map;
 
 public final class ApiLogFormatter {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-
     private static final String CSI = ((char) 27) + "[";
     private static final String RESET = CSI + "0m";
     private static final String BOLD = CSI + "1m";
@@ -203,40 +200,24 @@ public final class ApiLogFormatter {
         if (sql == null || sql.isBlank() || sqlHighlightColor == null) {
             return -1L;
         }
-        if (!needsJsonEscape(sql)) {
-            int sqlLen = sql.length();
-            int from = 0;
-            while (true) {
-                int keyIndex = body.indexOf(SQL_KEY_TOKEN, from);
-                if (keyIndex < 0) {
-                    return -1L;
-                }
-                int quoteStart = keyIndex + SQL_KEY_TOKEN.length();
-                int valueStart = quoteStart + 1;
-                int quoteEnd = valueStart + sqlLen;
-                if (quoteEnd < body.length()
-                        && body.charAt(quoteStart) == '"'
-                        && body.charAt(quoteEnd) == '"'
-                        && body.regionMatches(valueStart, sql, 0, sqlLen)) {
-                    return packSpan(valueStart, quoteEnd);
-                }
-                from = keyIndex + 1;
-            }
-        }
-        String encoded = encodeJsonString(sql);
-        if (encoded == null) {
-            return -1L;
-        }
-        int encodedLen = encoded.length();
+        String target = needsJsonEscape(sql)
+                ? new String(JsonStringEncoder.getInstance().quoteAsString(sql))
+                : sql;
+        int targetLen = target.length();
         int from = 0;
         while (true) {
             int keyIndex = body.indexOf(SQL_KEY_TOKEN, from);
             if (keyIndex < 0) {
                 return -1L;
             }
-            int valueOffset = keyIndex + SQL_KEY_TOKEN.length();
-            if (body.startsWith(encoded, valueOffset)) {
-                return packSpan(valueOffset + 1, valueOffset + encodedLen - 1);
+            int quoteStart = keyIndex + SQL_KEY_TOKEN.length();
+            int valueStart = quoteStart + 1;
+            int quoteEnd = valueStart + targetLen;
+            if (quoteEnd < body.length()
+                    && body.charAt(quoteStart) == '"'
+                    && body.charAt(quoteEnd) == '"'
+                    && body.regionMatches(valueStart, target, 0, targetLen)) {
+                return packSpan(valueStart, quoteEnd);
             }
             from = keyIndex + 1;
         }
@@ -314,14 +295,6 @@ public final class ApiLogFormatter {
 
     private static int spanEnd(long packed) {
         return (int) packed;
-    }
-
-    private static String encodeJsonString(String value) {
-        try {
-            return MAPPER.writeValueAsString(value);
-        } catch (JsonProcessingException e) {
-            return null;
-        }
     }
 
     private static boolean needsJsonEscape(String value) {

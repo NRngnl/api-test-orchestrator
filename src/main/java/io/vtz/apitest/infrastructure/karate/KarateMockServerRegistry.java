@@ -83,11 +83,14 @@ public class KarateMockServerRegistry implements MockServerPort {
                 swappedOut.releaseHttpClientsIfIdle();
                 return hotSwapped;
             }
-            if (!superseded.isEmpty()) {
+            boolean supersededExisting = !superseded.isEmpty();
+            if (supersededExisting) {
                 stopEntries(superseded);
             }
-            ports.awaitBindable(spec.port(), () -> stopAllGeneration != generation);
-            reservations.reserve(spec.port());
+            if (supersededExisting || ports.isClosing(spec.port())) {
+                ports.awaitBindable(spec.port(), () -> stopAllGeneration != generation);
+                reservations.reserve(spec.port());
+            }
             return bindAndRegister(spec, prepared, generation);
         } finally {
             portLock.unlock();
@@ -149,10 +152,22 @@ public class KarateMockServerRegistry implements MockServerPort {
 
     @Override
     public void stop(String id) {
-        Integer port = portOf(id);
-        if (port == null) {
+        Entry lookup;
+        synchronized (this) {
+            lookup = servers.get(id);
+            if (lookup == null) {
+                return;
+            }
+            if (!lookup.fixedPort()) {
+                servers.remove(id);
+                ports.markClosing(lookup.running().port());
+            }
+        }
+        if (!lookup.fixedPort()) {
+            stopEntries(List.of(lookup));
             return;
         }
+        int port = lookup.running().port();
         ReentrantLock portLock = portLockFor(port);
         portLock.lock();
         try {
@@ -210,6 +225,10 @@ public class KarateMockServerRegistry implements MockServerPort {
         reservations.close();
     }
 
+    int portLockCount() {
+        return portLocks.size();
+    }
+
     private void stopEntries(List<Entry> entries) {
         List<RuntimeException> errors = new ArrayList<>();
         for (Entry entry : entries) {
@@ -234,18 +253,13 @@ public class KarateMockServerRegistry implements MockServerPort {
             entry.server().stop(entry.stopMode());
             if (entry.fixedPort()) {
                 reservations.reserve(port);
-            }
-            if (entry.stopMode() == StopMode.FAST) {
-                ports.awaitListenerGone(port);
+                if (entry.stopMode() == StopMode.FAST) {
+                    ports.awaitListenerGone(port);
+                }
             }
         } finally {
             ports.unmarkClosing(port);
         }
-    }
-
-    private synchronized Integer portOf(String id) {
-        Entry entry = servers.get(id);
-        return entry == null ? null : entry.running().port();
     }
 
     synchronized NettyMockServer serverOnPort(int port) {

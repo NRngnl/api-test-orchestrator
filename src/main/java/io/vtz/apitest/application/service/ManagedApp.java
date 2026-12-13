@@ -22,6 +22,7 @@ final class ManagedApp {
     private final AppSpec spec;
     private final ApiProcessPort process;
     private final LogTail tail = new LogTail();
+    private volatile boolean ready;
 
     ManagedApp(AppSpec spec, ApiProcessPort process) {
         this.spec = spec;
@@ -40,11 +41,15 @@ final class ManagedApp {
                     new ApiProcessSpec(spec.command(), spec.workingDir(), spec.health().url(),
                             spec.health().timeout(), spec.health().interval(), resolved),
                     event -> {
-                        tail.add(event.raw());
+                        if (!ready) {
+                            tail.add(event.raw());
+                        }
                         events.stdout(spec.name(), event);
                     },
                     line -> {
-                        tail.add(line);
+                        if (!ready) {
+                            tail.add(line);
+                        }
                         events.stderr(spec.name(), line);
                     });
         } catch (RuntimeException e) {
@@ -61,6 +66,8 @@ final class ManagedApp {
             failIfExited();
             if (probe.isHealthy(health)) {
                 failIfExited();
+                ready = true;
+                tail.clear();
                 return true;
             }
             long remainingNanos = deadline - System.nanoTime();

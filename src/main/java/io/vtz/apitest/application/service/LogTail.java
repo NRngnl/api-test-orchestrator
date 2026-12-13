@@ -22,4 +22,8 @@ final class LogTail {
     synchronized List<String> lines() {
         return List.copyOf(lines);
     }
+
+    synchronized void clear() {
+        lines.clear();
+    }
 }

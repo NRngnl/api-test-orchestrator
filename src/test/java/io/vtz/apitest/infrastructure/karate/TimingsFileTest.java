@@ -8,8 +8,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -63,5 +69,41 @@ class TimingsFileTest {
         Path file = Files.writeString(directory.resolve("bad.json"), "[1, 2");
 
         assertThrows(IOException.class, () -> TimingsFile.read(file));
+    }
+
+    @Test
+    void concurrentMergesPreserveEveryWorkersTimingsWithoutCorruptingJson() throws Exception {
+        Path file = directory.resolve("shared-timings.json");
+        int workers = 8;
+        int perWorker = 5;
+        CountDownLatch start = new CountDownLatch(1);
+
+        try (ExecutorService executor = Executors.newFixedThreadPool(workers)) {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int w = 0; w < workers; w++) {
+                int worker = w;
+                futures.add(executor.submit(() -> {
+                    Map<String, Double> measured = new LinkedHashMap<>();
+                    for (int i = 0; i < perWorker; i++) {
+                        measured.put("w" + worker + "/f" + i + ".feature", worker + (i + 1) * 0.25);
+                    }
+                    start.await();
+                    TimingsFile.merge(file, measured);
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> future : futures) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+        }
+
+        FeatureTimings merged = TimingsFile.read(file);
+        assertEquals(workers * perWorker, merged.seconds().size());
+        for (int w = 0; w < workers; w++) {
+            for (int i = 0; i < perWorker; i++) {
+                assertEquals(w + (i + 1) * 0.25, merged.seconds().get("w" + w + "/f" + i + ".feature"));
+            }
+        }
     }
 }

@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -28,10 +29,11 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
         int exitCode = cli.call();
 
         assertEquals(0, exitCode);
-        assertEquals(List.of(
+        assertEquals(3, calls.size());
+        assertEquals(Set.of(
                 "provision orders orders_tpl orders_w3",
-                "provision billing billing_tpl billing_w3",
-                "karate worker=3"), calls);
+                "provision billing billing_tpl billing_w3"), Set.copyOf(calls.subList(0, 2)));
+        assertEquals("karate worker=3", calls.get(2));
         assertEquals(new DatabaseTarget("jdbc:mysql://db.example:3306/", "setup", null), targets.getFirst());
         assertNull(replicas.getFirst());
         assertTrue(out().contains("[engine] worker 3 databases: orders_w3, billing_w3"), out());
@@ -54,11 +56,11 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
         int exitCode = cli.call();
 
         assertEquals(0, exitCode);
-        assertEquals(List.of(
+        assertEquals(4, calls.size());
+        assertEquals(Set.of(
                 "provision orders orders_tpl orders_w3",
-                "provision billing billing_tpl billing_w3",
-                "await replica, apps started: false",
-                "karate"), calls);
+                "provision billing billing_tpl billing_w3"), Set.copyOf(calls.subList(0, 2)));
+        assertEquals(List.of("await replica, apps started: false", "karate"), calls.subList(2, 4));
         assertEquals(new DatabaseTarget("jdbc:mysql://replica.example:3306/", "setup", null), replicas.getFirst());
         assertTrue(out().contains("[orders] db=orders_w3"), out());
     }
@@ -78,7 +80,7 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
         int exitCode = cli.call();
 
         assertEquals(1, exitCode);
-        assertEquals(List.of("provision orders orders_tpl orders_w3", "provision billing billing_tpl billing_w3"), calls);
+        assertEquals(Set.of("provision orders orders_tpl orders_w3", "provision billing billing_tpl billing_w3"), Set.copyOf(calls));
         assertTrue(err().contains("[engine:error] Timed out after 60 s waiting for the replica jdbc:mysql://replica.example:3306/"), err());
         assertFalse(out().contains("[orders]"), out());
     }
@@ -243,8 +245,10 @@ class ApiTestOrchestratorCliWorkerTest extends CliWorkerFixture {
         int exitCode = cli.call();
 
         assertEquals(0, exitCode);
-        assertEquals(List.of("provision inventory inventory_tpl inventory_w3", "provision ledger ledger_tpl ledger_w3", "karate"),
-                calls);
+        assertEquals(3, calls.size());
+        assertEquals(Set.of("provision inventory inventory_tpl inventory_w3", "provision ledger ledger_tpl ledger_w3"),
+                Set.copyOf(calls.subList(0, 2)));
+        assertEquals("karate", calls.get(2));
     }
 
     @Test

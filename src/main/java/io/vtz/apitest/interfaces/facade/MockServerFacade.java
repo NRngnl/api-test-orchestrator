@@ -8,13 +8,14 @@ import io.vtz.apitest.domain.mock.StopMode;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 public class MockServerFacade {
     private static final String DEFAULT_CERT_ENV = "ATO_MOCK_SSL_CERT_PATH";
     private static final String DEFAULT_KEY_ENV = "ATO_MOCK_SSL_KEY_PATH";
 
     private final MockServerPort mockServers;
-    private final Map<String, String> variables;
+    private final Function<String, String> envLookup;
     private final StopMode stopMode;
     private final boolean keepAlive;
 
@@ -23,7 +24,7 @@ public class MockServerFacade {
     }
 
     public MockServerFacade(MockServerPort mockServers, StopMode stopMode, boolean keepAlive) {
-        this(mockServers, System.getenv(), stopMode, keepAlive);
+        this(mockServers, System::getenv, stopMode, keepAlive);
     }
 
     MockServerFacade(MockServerPort mockServers, Map<String, String> variables) {
@@ -31,14 +32,22 @@ public class MockServerFacade {
     }
 
     MockServerFacade(MockServerPort mockServers, Map<String, String> variables, StopMode stopMode, boolean keepAlive) {
+        this(mockServers, mapLookup(variables), stopMode, keepAlive);
+    }
+
+    MockServerFacade(
+            MockServerPort mockServers,
+            Function<String, String> envLookup,
+            StopMode stopMode,
+            boolean keepAlive) {
         this.mockServers = mockServers;
-        this.variables = Map.copyOf(variables == null ? Map.of() : variables);
+        this.envLookup = envLookup == null ? key -> null : envLookup;
         this.stopMode = stopMode == null ? StopMode.FAST : stopMode;
         this.keepAlive = keepAlive;
     }
 
     public RunningMockServer start(Map<String, Object> options) {
-        return mockServers.start(toSpec(options, variables, stopMode, keepAlive));
+        return mockServers.start(toSpec(options, envLookup, stopMode, keepAlive));
     }
 
     public RunningMockServer start(String feature) {
@@ -69,8 +78,16 @@ public class MockServerFacade {
         return mockServers.getVariable(port, key);
     }
 
+    private static Function<String, String> mapLookup(Map<String, String> variables) {
+        if (variables == null || variables.isEmpty()) {
+            return key -> null;
+        }
+        Map<String, String> copy = Map.copyOf(variables);
+        return copy::get;
+    }
+
     private static MockServerSpec toSpec(
-            Map<String, Object> options, Map<String, String> variables, StopMode stopMode, boolean keepAlive) {
+            Map<String, Object> options, Function<String, String> envLookup, StopMode stopMode, boolean keepAlive) {
         String feature = string(options.getOrDefault("feature", options.get("mock")));
         int port = integer(options.get("port"), 0);
         boolean ssl = bool(options.get("ssl"), false);
@@ -84,10 +101,10 @@ public class MockServerFacade {
         }
         if (ssl) {
             if (certPath == null || certPath.isBlank()) {
-                certPath = string(variables.get(DEFAULT_CERT_ENV));
+                certPath = string(envLookup.apply(DEFAULT_CERT_ENV));
             }
             if (keyPath == null || keyPath.isBlank()) {
-                keyPath = string(variables.get(DEFAULT_KEY_ENV));
+                keyPath = string(envLookup.apply(DEFAULT_KEY_ENV));
             }
         }
         String pathPrefix = string(options.get("pathPrefix"));

@@ -5,11 +5,16 @@ import io.vtz.apitest.domain.process.CommandResult;
 import io.vtz.apitest.domain.process.ExecCommandSpec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -105,5 +110,42 @@ class ProcessCommandRunnerTest {
         assertEquals(2, result.exitCode());
         assertTrue(result.output().contains("out-only"));
         assertTrue(result.output().contains("err-only"));
+    }
+
+    @Test
+    void outputReaderUsesDaemonPlatformThreadWithoutPinningVirtualThreads(@TempDir Path tempDir) throws Exception {
+        Path gate = tempDir.resolve("gate");
+        ExecCommandSpec spec = new ExecCommandSpec(
+                List.of("sh", "-c", "echo ready; while [ ! -e '" + gate + "' ]; do sleep 0.02; done"),
+                null,
+                Map.of(),
+                Map.of(),
+                COMMAND_BOUND);
+        CountDownLatch ready = new CountDownLatch(1);
+        FutureTask<CommandResult> runTask = new FutureTask<>(() -> new ProcessCommandRunner().run(spec, event -> {
+            if ("ready".equals(event.raw())) {
+                ready.countDown();
+            }
+        }));
+        Thread runnerThread = Thread.ofPlatform().daemon(true).start(runTask);
+        try {
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            List<Thread> readerThreads = Thread.getAllStackTraces().keySet().stream()
+                    .filter(thread -> "ato-command-output-reader".equals(thread.getName()))
+                    .toList();
+            assertFalse(readerThreads.isEmpty(), "output reader must be a platform thread");
+            assertTrue(readerThreads.stream().allMatch(thread -> !thread.isVirtual() && thread.isDaemon()));
+
+            CountDownLatch virtualTaskDone = new CountDownLatch(1);
+            Thread.ofVirtual().start(virtualTaskDone::countDown);
+            assertTrue(virtualTaskDone.await(1, TimeUnit.SECONDS));
+        } finally {
+            Files.createFile(gate);
+        }
+
+        CommandResult result = runTask.get(10, TimeUnit.SECONDS);
+        runnerThread.join(10_000);
+        assertEquals(0, result.exitCode());
+        assertTrue(result.output().contains("ready"));
     }
 }

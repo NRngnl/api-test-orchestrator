@@ -138,7 +138,10 @@ Replace loops of single-row `insertSafe(...)` and sequential `truncateTable(...)
 Replace blind sleeps in features and batch helpers with bounded polling (`retry until` in Karate, or waiting on a DB row / HTTP status / mock variable). Fixed 1s sleeps accumulate rapidly across hundreds of scenarios on serialized shards.
 
 ### Keep HTTP keep-alive reuse effective
-`ato` shares a pooled HTTP connection manager across scenarios (with per-scenario isolated cookies, timeouts, and redirect config). Avoid unnecessarily overriding `proxy`, `localAddress`, `httpRetryEnabled`, or custom `trustStore` on scenarios that do not need them, as those fall back to a dedicated per-scenario `ApacheHttpClient`.
+`ato` shares a pooled HTTP connection manager across scenarios (with per-scenario isolated cookies, timeouts, and redirect config, and lazy TLS initialization so HTTP-only suites skip loading system CA truststores). Avoid unnecessarily overriding `proxy`, `localAddress`, `httpRetryEnabled`, or custom `trustStore` on scenarios that do not need them, as those fall back to a dedicated per-scenario `ApacheHttpClient`.
+
+### Avoid `call read('helper.feature')` inside every scenario
+Karate reparses feature files on each `call read(...)`. For shared setup or auth helpers, use `callonce` (which `ato` automatically evicts from `callOnceCacheStore` / `setupOnceCacheStore` on top-level feature exit so fixtures do not accumulate in Old Gen) or `karate.callSingle` / JS functions in `karate-config.js`.
 
 ---
 
@@ -160,18 +163,43 @@ api-test-orchestrator \
 - Features missing from `--timings` are automatically weighted by file byte size (calibrated against known timings when present), preventing skewed shards on cold starts or newly added features.
 - Merge shard timings periodically with `jq -S -s add timings-*.json > feature-timings.json`.
 
+### Use dynamic work-stealing (`--queue-dir`) for multi-worker hosts
+When running multiple worker containers on the same host (or any runners sharing a mounted volume), prefer `--queue-dir <dir>` over static `--shard k/n` to eliminate idle tails caused by timing drift or cold estimates:
+
+```bash
+# Launch N workers in parallel (each with its own container network and --worker <n>)
+api-test-orchestrator \
+  --config /app/api-test-orchestrator.yml \
+  --worker "${WORKER_ID}" \
+  --queue-dir /shared/queue \
+  --timings /shared/feature-timings.json \
+  --write-timings /shared/feature-timings.json \
+  /tests
+```
+
+- The first worker initializes `<queue-dir>` under an exclusive file lock with zero-padded `.todo` entries sorted longest-first (using `--timings` with file-size fallback).
+- Each worker starts apps and worker databases once, reuses one `PooledHttpClientFactory` and `callSingle` cache across claimed features, claims the next `.todo` atomically via `ATOMIC_MOVE`, and discards each feature's `Suite` immediately on completion (keeping heap usage O(1) per feature).
+- `--write-timings` uses a file lock + atomic move, so multiple `--queue-dir` workers can safely merge into the same timings file.
+- `--queue-dir` cannot be combined with `--shard` or `classpath:` paths.
+
 ### Choose the right concurrency model
 
 | Strategy | When to use | Mock & DB requirements |
 | --- | --- | --- |
-| **More CI shards (`--shard k/n`)** | Fastest drop-in win when suites share fixed mock ports or server-wide MySQL state (`MASTER_POS_WAIT`, `SET GLOBAL`, `performance_schema`) | None — each shard has its own network namespace and MySQL stack |
-| **Parallel worker containers (`--worker n`)** | Running multiple workers against one shared MySQL on a larger runner (e.g. 4–8 vCPU) | Apps must take DB names via `dbEnv`; features must use `ato.db(...)`; no server-wide MySQL state; run each worker in its own container network namespace if mocks use fixed ports |
-| **Per-worker MySQL (`docker/per-worker-mysql`)** | Parallel workers on one host when suites need isolated replicas or server-wide SQL | Run each worker container on its worker Compose network without `--worker` |
-| **In-JVM threads (`--threads n`)** | Features with independent data and dynamic mock ports (`port: 0`) | Never use `@parallel=false` (ignored in Karate v2); guard shared fixed mock ports or shared DB tables with `@lock=<name>` (e.g. `@lock=port-39992`), stop mocks by `id`, never call `stopAllMockServers()` |
+| **Dynamic queue workers (`--queue-dir` + `--worker n`)** | Fastest option on a multi-core runner (4–8+ vCPU) or shared volume: eliminates shard tail imbalance and keeps per-worker memory O(1) | Shared filesystem mount for `--queue-dir`; apps take DB names via `dbEnv` (or per-worker MySQL); separate container network namespaces if mocks use fixed ports |
+| **More CI shards (`--shard k/n`)** | Fastest drop-in win across independent CI VMs with no shared volume, or suites with server-wide MySQL state (`MASTER_POS_WAIT`, `SET GLOBAL`, `performance_schema`) | None — each shard has its own network namespace and MySQL stack |
+| **Parallel worker containers (`--worker n`)** | Static shards against one shared MySQL on a larger runner (independent logical DBs provision in parallel using a single lock connection) | Apps must take DB names via `dbEnv`; features must use `ato.db(...)`; no server-wide MySQL state; separate container network namespaces if mocks use fixed ports |
+| **Per-worker MySQL (`docker/per-worker-mysql`)** | Parallel workers on one host when suites need isolated replicas or server-wide SQL (combines cleanly with `--queue-dir`) | Run each worker container on its worker Compose network without `--worker` |
+| **In-JVM threads (`--threads n`)** | Features with independent data and dynamic mock ports (`port: 0`); `ato` automatically orders features longest-first when `threads > 1` | Never use `@parallel=false` (ignored in Karate v2); guard shared fixed mock ports or shared DB tables with `@lock=<name>` (e.g. `@lock=port-39992`), stop mocks by `id`, never call `stopAllMockServers()` |
 
 ### Tune JVM & container startup in CI
-- The Corretto 27 runner image automatically enables `-XX:+UseCompactObjectHeaders` (overridable via `JAVA_OPTS`).
-- For short shards (under ~2 minutes on 2-vCPU runners), benchmark `JAVA_OPTS="-XX:TieredStopAtLevel=1"` — skipping C2 compilation frees CPU on 2-core runners and cuts wall time significantly on short runs. For long shards (>3 minutes), compare default vs `-XX:TieredStopAtLevel=1` on the real shard before adopting.
+- The Corretto 27 runner image automatically applies low-memory / fast-CI JVM defaults unless overridden in `JAVA_OPTS`:
+  - `-XX:+UseCompactObjectHeaders`
+  - `-XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:MaxRAMPercentage=15 -XX:MaxNewSize=64m`
+  - `-XX:MetaspaceSize=48m -Xss384k`
+  - `-XX:TieredStopAtLevel=1` when effective cgroup CPUs `<= 2` (detected from cgroup v2 `cpu.max` / cgroup v1 quota / `nproc`)
+- Every default is skipped automatically if you pass an overriding flag in `JAVA_OPTS` (for example `-XX:+UseG1GC`, `-Xmx1g`, `-XX:+TieredCompilation`, or `-Xss512k`).
+- Keep these defaults on 2-vCPU CI runners; they typically cut Peak RSS by 40–50% while lowering startup and JIT contention. If a single worker runs very high `--threads` on a large-RAM runner (8+ vCPU), override with `JAVA_OPTS="-XX:+UseG1GC -Xmx2g"`.
 - Speed up MySQL service cold boot in CI:
   - Mount MySQL datadir on `tmpfs` with `--innodb-flush-log-at-trx-commit=0 --skip-log-bin` (except when replication is required, where `--sync-binlog=0 --innodb-flush-log-at-trx-commit=0` still keeps binlogs fast).
   - Use `1s–2s` healthcheck intervals instead of `5s` during container boot.

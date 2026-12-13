@@ -1,5 +1,9 @@
 package io.vtz.apitest.infrastructure.karate;
 
+import io.karatelabs.core.KarateConfig;
+import io.karatelabs.http.HttpClient;
+import io.karatelabs.http.HttpRequest;
+import io.karatelabs.http.HttpResponse;
 import io.vtz.apitest.domain.test.TestRunRequest;
 import io.vtz.apitest.domain.test.TestRunResult;
 import org.junit.jupiter.api.Test;
@@ -29,13 +33,70 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PooledHttpClientFactoryTest {
     @TempDir
     Path directory;
+
+    @Test
+    void defersPoolAndSystemTlsInitializationUntilFirstMatchingRequest() throws Exception {
+        Path keyStorePath = generateSelfSignedPkcs12(directory.resolve("lazy-tls-server.p12"));
+        assertDoesNotThrow(() -> {
+            try (PooledHttpClientFactory unused = new PooledHttpClientFactory(1)) {
+                assertFalse(unused.isDefaultPoolInitialized());
+                assertFalse(unused.isTrustAllPoolInitialized());
+                assertFalse(unused.isDefaultTlsInitialized());
+            }
+        });
+
+        try (KeepAliveTestServer httpServer = KeepAliveTestServer.startHttp();
+             KeepAliveTestServer httpsServer = KeepAliveTestServer.startHttps(keyStorePath);
+             PooledHttpClientFactory factory = new PooledHttpClientFactory(2)) {
+            assertFalse(factory.isDefaultPoolInitialized());
+            assertFalse(factory.isTrustAllPoolInitialized());
+            assertFalse(factory.isDefaultTlsInitialized());
+
+            HttpClient plainClient = factory.create();
+            HttpRequest httpRequest = new HttpRequest();
+            httpRequest.setMethod("GET");
+            httpRequest.setUrl("http://127.0.0.1:" + httpServer.port() + "/ok/plain");
+            HttpResponse httpResponse = plainClient.invoke(httpRequest);
+            factory.release(plainClient);
+
+            assertEquals(200, httpResponse.getStatus());
+            assertTrue(factory.isDefaultPoolInitialized());
+            assertFalse(factory.isDefaultTlsInitialized());
+            assertFalse(factory.isTrustAllPoolInitialized());
+
+            HttpClient trustAllClient = factory.create();
+            KarateConfig trustAllConfig = new KarateConfig();
+            trustAllConfig.configure("ssl", true);
+            trustAllClient.apply(trustAllConfig);
+            HttpRequest trustAllRequest = new HttpRequest();
+            trustAllRequest.setMethod("GET");
+            trustAllRequest.setUrl("https://127.0.0.1:" + httpsServer.port() + "/ok/trust-all");
+            HttpResponse trustAllResponse = trustAllClient.invoke(trustAllRequest);
+            factory.release(trustAllClient);
+
+            assertEquals(200, trustAllResponse.getStatus());
+            assertTrue(factory.isTrustAllPoolInitialized());
+            assertFalse(factory.isDefaultTlsInitialized());
+
+            HttpClient defaultHttpsClient = factory.create();
+            HttpRequest defaultHttpsRequest = new HttpRequest();
+            defaultHttpsRequest.setMethod("GET");
+            defaultHttpsRequest.setUrl("https://127.0.0.1:" + httpsServer.port() + "/ok/default-tls");
+            assertThrows(RuntimeException.class, () -> defaultHttpsClient.invoke(defaultHttpsRequest));
+            factory.release(defaultHttpsClient);
+
+            assertTrue(factory.isDefaultTlsInitialized());
+        }
+    }
 
     @Test
     void reusesKeepAliveTcpConnectionsAcrossScenariosInOneSuite() throws Exception {

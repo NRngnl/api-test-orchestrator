@@ -66,8 +66,8 @@ public class ApiProcessSupervisor implements ApiProcessPort {
                 AsyncSink<LogEvent> runningStdoutSink = startedStdoutSink;
                 AsyncSink<String> runningStderrSink = startedStderrSink;
                 lastExitCode = null;
-                stdoutReader = Thread.ofVirtual().name("ato-api-stdout-reader").start(() -> readStdout(runningProcess, runningStdoutSink));
-                stderrReader = Thread.ofVirtual().name("ato-api-stderr-reader").start(() -> readStderr(runningProcess, runningStderrSink));
+                stdoutReader = Thread.ofPlatform().daemon(true).name("ato-api-stdout-reader").start(() -> readStdout(runningProcess, runningStdoutSink));
+                stderrReader = Thread.ofPlatform().daemon(true).name("ato-api-stderr-reader").start(() -> readStderr(runningProcess, runningStderrSink));
             } catch (Exception e) {
                 cleanupFailedStart(started, startedStdoutSink, startedStderrSink);
                 throw new IllegalStateException("Failed to start API process: " + spec.command(), e);

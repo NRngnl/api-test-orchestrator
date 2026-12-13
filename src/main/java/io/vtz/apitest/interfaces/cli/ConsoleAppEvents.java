@@ -11,6 +11,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 final class ConsoleAppEvents implements AppEventsPort {
+    private static final int MAX_CORRELATED_REQUESTS = 16;
+
     private final LogFilterRule filterRule;
     private final ApiLogFormatter formatter;
     private final boolean failedOnly;
@@ -69,6 +71,6 @@ final class ConsoleAppEvents implements AppEventsPort {
     }
 
     private RequestLogCorrelator correlator(String app) {
-        return correlators.computeIfAbsent(app, name -> new RequestLogCorrelator());
+        return correlators.computeIfAbsent(app, name -> new RequestLogCorrelator(MAX_CORRELATED_REQUESTS));
     }
 }

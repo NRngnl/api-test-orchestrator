@@ -9,6 +9,7 @@ import io.vtz.apitest.application.service.IdentifierFactory;
 import io.vtz.apitest.domain.app.AppSpec;
 import io.vtz.apitest.domain.db.DatabaseNames;
 import io.vtz.apitest.domain.db.DatabaseTarget;
+import io.vtz.apitest.domain.process.CommandResult;
 import io.vtz.apitest.infrastructure.config.FrameworkConfig;
 import io.vtz.apitest.infrastructure.config.FrameworkConfigLoader;
 import io.vtz.apitest.infrastructure.db.DatabaseGatewayRegistry;
@@ -18,18 +19,21 @@ import io.vtz.apitest.infrastructure.process.ProcessCommandRunner;
 import io.vtz.apitest.interfaces.cli.ApiLogFormatter;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class ApiTestOrchestrator implements AutoCloseable {
     public static final String CONFIG_PROPERTY = "ato.config";
     public static final String WORKER_PROPERTY = "ato.worker";
     private static final String CONFIG_ENVIRONMENT_VARIABLE = "ATO_CONFIG";
     private static final KarateMockServerRegistry PROCESS_MOCK_SERVERS = new KarateMockServerRegistry();
+    private static final Set<Integer> RESERVED_PROCESS_MOCK_PORTS = ConcurrentHashMap.newKeySet();
     private static final DatabaseGatewayRegistry PROCESS_DATABASE_GATEWAYS = new DatabaseGatewayRegistry();
 
     private final FrameworkConfig config;
@@ -39,9 +43,9 @@ public class ApiTestOrchestrator implements AutoCloseable {
     private final DateFactory dateFactory;
     private final IdentifierFactory identifierFactory;
     private final ChecksumService checksumService;
-    private final ProcessFacade processFacade;
     private final AppsFacade appsFacade;
-    private final FeatureBridge featureBridge;
+    private volatile ProcessFacade processFacade;
+    private volatile FeatureBridge featureBridge;
 
     public ApiTestOrchestrator(FrameworkConfig config) {
         this(config, workerFromProperty());
@@ -53,28 +57,31 @@ public class ApiTestOrchestrator implements AutoCloseable {
         this.identifierFactory = new IdentifierFactory();
         this.databaseFacades = createDatabaseFacades(config, databaseNames, identifierFactory);
         this.mockServerFacade = new MockServerFacade(PROCESS_MOCK_SERVERS, config.toMockStopMode(), config.toMockKeepAlive());
-        PROCESS_MOCK_SERVERS.reservePorts(config.karate.mockPorts);
+        reserveProcessMockPorts(config.karate.mockPorts);
         this.dateFactory = new DateFactory();
         this.checksumService = new ChecksumService();
         List<AppSpec> appSpecs = config.toAppSpecs();
-        this.processFacade = new ProcessFacade(
-                new ProcessCommandRunner(),
-                new DotenvParser(),
-                new ApiLogFormatter(config.logging),
-                effective -> config.toChildDatabaseEnv(databaseNames, effective));
         this.appsFacade = new AppsFacade(() -> appSpecs);
-        this.featureBridge = new FeatureBridge(
-                databaseFacades,
-                config.defaultDatabaseName(),
-                mockServerFacade,
-                dateFactory,
-                identifierFactory,
-                checksumService,
-                processFacade);
     }
 
     public static void reserveProcessMockPorts(Collection<Integer> ports) {
-        PROCESS_MOCK_SERVERS.reservePorts(ports);
+        if (ports == null || ports.isEmpty()) {
+            return;
+        }
+        List<Integer> missing = null;
+        for (Integer port : ports) {
+            if (port != null && port > 0 && !RESERVED_PROCESS_MOCK_PORTS.contains(port)) {
+                if (missing == null) {
+                    missing = new ArrayList<>();
+                }
+                missing.add(port);
+            }
+        }
+        if (missing == null) {
+            return;
+        }
+        PROCESS_MOCK_SERVERS.reservePorts(missing);
+        RESERVED_PROCESS_MOCK_PORTS.addAll(missing);
     }
 
     public static void stopProcessMockServers() {
@@ -166,7 +173,21 @@ public class ApiTestOrchestrator implements AutoCloseable {
     }
 
     public ProcessFacade process() {
-        return processFacade;
+        ProcessFacade facade = processFacade;
+        if (facade == null) {
+            synchronized (this) {
+                facade = processFacade;
+                if (facade == null) {
+                    facade = new ProcessFacade(
+                            new ProcessCommandRunner(),
+                            new DotenvParser(),
+                            new ApiLogFormatter(config.logging),
+                            effective -> config.toChildDatabaseEnv(databaseNames, effective));
+                    processFacade = facade;
+                }
+            }
+        }
+        return facade;
     }
 
     public AppsFacade apps() {
@@ -174,7 +195,33 @@ public class ApiTestOrchestrator implements AutoCloseable {
     }
 
     public FeatureBridge helpers() {
-        return featureBridge;
+        FeatureBridge bridge = featureBridge;
+        if (bridge == null) {
+            synchronized (this) {
+                bridge = featureBridge;
+                if (bridge == null) {
+                    bridge = new FeatureBridge(
+                            databaseFacades,
+                            config.defaultDatabaseName(),
+                            mockServerFacade,
+                            dateFactory,
+                            identifierFactory,
+                            checksumService,
+                            null) {
+                        @Override
+                        public CommandResult execCmd(Map<String, Object> options) {
+                            return process().execCmd(options);
+                        }
+                    };
+                    featureBridge = bridge;
+                }
+            }
+        }
+        return bridge;
+    }
+
+    boolean isProcessFacadeInitialized() {
+        return processFacade != null;
     }
 
     @Override

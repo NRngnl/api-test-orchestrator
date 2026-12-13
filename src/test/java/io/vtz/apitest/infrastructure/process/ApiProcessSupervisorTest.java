@@ -7,8 +7,10 @@ import org.junit.jupiter.api.Timeout;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -80,6 +82,55 @@ class ApiProcessSupervisorTest {
             assertEquals(0, supervisor.stop());
         } finally {
             supervisor.stop();
+        }
+    }
+
+    @Test
+    void silentSubprocessesDoNotStarveVirtualThreadCarriersOrStop() throws Exception {
+        int count = Math.max(2, Runtime.getRuntime().availableProcessors() / 2 + 1);
+        List<ApiProcessSupervisor> supervisors = new ArrayList<>(count);
+        try {
+            ApiProcessSpec silent = spec(List.of("sleep", "60"), Duration.ofSeconds(5));
+            for (int i = 0; i < count; i++) {
+                ApiProcessSupervisor supervisor = new ApiProcessSupervisor();
+                supervisors.add(supervisor);
+                supervisor.start(silent, event -> {
+                }, line -> {
+                });
+            }
+            Thread.sleep(100);
+
+            long start = System.nanoTime();
+            List<Thread> readerThreads = Thread.getAllStackTraces().keySet().stream()
+                    .filter(thread -> "ato-api-stdout-reader".equals(thread.getName())
+                            || "ato-api-stderr-reader".equals(thread.getName()))
+                    .toList();
+            assertEquals(count * 2, readerThreads.size(),
+                    "pipe readers must be platform threads, not virtual threads");
+            assertTrue(readerThreads.stream().allMatch(thread -> !thread.isVirtual() && thread.isDaemon()));
+
+            CountDownLatch virtualTasksDone = new CountDownLatch(count);
+            for (int i = 0; i < count; i++) {
+                Thread.ofVirtual().start(virtualTasksDone::countDown);
+            }
+            assertTrue(virtualTasksDone.await(1, TimeUnit.SECONDS),
+                    "virtual thread tasks starved while silent subprocesses were running");
+
+            CountDownLatch stopsDone = new CountDownLatch(count);
+            for (ApiProcessSupervisor supervisor : supervisors) {
+                Thread.ofVirtual().start(() -> {
+                    supervisor.stop(Duration.ofSeconds(1));
+                    stopsDone.countDown();
+                });
+            }
+            assertTrue(stopsDone.await(1, TimeUnit.SECONDS),
+                    "ApiProcessSupervisor.stop() on virtual threads did not complete promptly");
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsedMillis < 1_000, "elapsed=" + elapsedMillis + "ms");
+        } finally {
+            for (ApiProcessSupervisor supervisor : supervisors) {
+                supervisor.stop(Duration.ofSeconds(1));
+            }
         }
     }
 

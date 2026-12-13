@@ -11,11 +11,11 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 
 public final class MysqlWorkerDatabases implements WorkerDatabasePort {
     private static final int TEMPLATE_LOCK_TIMEOUT_SECONDS = 600;
@@ -26,7 +26,8 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
     private final DatabaseTarget setup;
     private final DatabaseTarget replica;
     private final int replicaWaitTimeoutSeconds;
-    private final Map<String, Connection> workerLocks = new HashMap<>();  
+    private final Set<String> heldWorkerLocks = new HashSet<>();
+    private Connection lockConnection;
 
     public MysqlWorkerDatabases(DatabaseTarget setup) {
         this(setup, null);
@@ -51,6 +52,7 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
         try {
             holdWorker(workerName);
             try (Connection lockSession = open()) {
+                Sql.execute(lockSession, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
                 if (!acquire(lockSession, lock, TEMPLATE_LOCK_TIMEOUT_SECONDS)) {
                     throw new IllegalStateException(
                             "Timed out after " + TEMPLATE_LOCK_TIMEOUT_SECONDS + " s waiting for lock " + lock);
@@ -99,7 +101,7 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
     }
 
     @Override
-    public void drop(String workerName) {
+    public synchronized void drop(String workerName) {
         requireWorkerName(workerName);
         try {
             Connection session = holdWorker(workerName);
@@ -113,32 +115,67 @@ public final class MysqlWorkerDatabases implements WorkerDatabasePort {
 
     @Override
     public synchronized void close() {
-        workerLocks.values().forEach(MysqlWorkerDatabases::closeQuietly);
-        workerLocks.clear();
+        closeQuietly(lockConnection);
+        lockConnection = null;
+        heldWorkerLocks.clear();
     }
 
     private synchronized Connection holdWorker(String workerName) throws SQLException {
-        Connection held = workerLocks.get(workerName);
-        if (held != null) {
-            return held;
+        if (heldWorkerLocks.contains(workerName) && lockConnection != null) {
+            return lockConnection;
+        }
+        Connection session = ensureLockConnection();
+        boolean acquired;
+        try {
+            acquired = acquire(session, workerLockName(workerName), WORKER_LOCK_TIMEOUT_SECONDS);
+        } catch (SQLException | RuntimeException e) {
+            closeLockIfUnused();
+            throw e;
+        }
+        if (!acquired) {
+            closeLockIfUnused();
+            throw new IllegalStateException("Another process is using " + workerName
+                    + ". Use another --worker number, or wait for that process to end");
+        }
+        heldWorkerLocks.add(workerName);
+        return session;
+    }
+
+    private Connection ensureLockConnection() throws SQLException {
+        if (lockConnection != null) {
+            return lockConnection;
         }
         Connection session = open();
         try {
             Sql.execute(session, SESSION_LIVES_LONG);
-            if (!acquire(session, workerLockName(workerName), WORKER_LOCK_TIMEOUT_SECONDS)) {
-                throw new IllegalStateException("Another process is using " + workerName
-                        + ". Use another --worker number, or wait for that process to end");
-            }
         } catch (SQLException | RuntimeException e) {
             closeQuietly(session);
             throw e;
         }
-        workerLocks.put(workerName, session);
+        lockConnection = session;
         return session;
     }
 
-    private synchronized void releaseWorker(String workerName) {
-        closeQuietly(workerLocks.remove(workerName));
+    private void closeLockIfUnused() {
+        if (heldWorkerLocks.isEmpty() && lockConnection != null) {
+            Connection session = lockConnection;
+            lockConnection = null;
+            closeQuietly(session);
+        }
+    }
+
+    private synchronized void releaseWorker(String workerName) throws SQLException {
+        if (!heldWorkerLocks.remove(workerName)) {
+            return;
+        }
+        if (lockConnection == null) {
+            return;
+        }
+        try {
+            release(lockConnection, workerLockName(workerName));
+        } finally {
+            closeLockIfUnused();
+        }
     }
 
     private Connection openReplica(String replicaUrl) {

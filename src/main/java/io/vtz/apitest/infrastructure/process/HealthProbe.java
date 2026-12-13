@@ -4,20 +4,16 @@ import io.vtz.apitest.application.port.HealthProbePort;
 import io.vtz.apitest.domain.app.HealthCheck;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 
 public class HealthProbe implements HealthProbePort {
-    private static final Duration ATTEMPT_TIMEOUT = Duration.ofSeconds(2);
+    private static final int HTTP_TIMEOUT_MILLIS = 2_000;
     private static final int TCP_CONNECT_TIMEOUT_MILLIS = 500;
     private static final int FIRST_UNHEALTHY_STATUS = 500;
-
-    private volatile HttpClient client;
 
     @Override
     public boolean isHealthy(HealthCheck check) {
@@ -25,26 +21,6 @@ public class HealthProbe implements HealthProbePort {
             case TCP -> canConnect(check.url());
             case HTTP -> answersBelow500(check.url());
         };
-    }
-
-    boolean hasHttpClient() {
-        return client != null;
-    }
-
-    private HttpClient httpClient() {
-        HttpClient existing = client;
-        if (existing != null) {
-            return existing;
-        }
-        synchronized (this) {
-            if (client == null) {
-                client = HttpClient.newBuilder()
-                        .version(HttpClient.Version.HTTP_1_1)
-                        .connectTimeout(ATTEMPT_TIMEOUT)
-                        .build();
-            }
-            return client;
-        }
     }
 
     static boolean canConnect(URI url) {
@@ -57,15 +33,46 @@ public class HealthProbe implements HealthProbePort {
         }
     }
 
-    private boolean answersBelow500(URI url) {
-        HttpRequest request = HttpRequest.newBuilder(url).timeout(ATTEMPT_TIMEOUT).GET().build();
+    private static boolean answersBelow500(URI url) {
+        HttpURLConnection connection = null;
+        int status = -1;
         try {
-            return httpClient().send(request, HttpResponse.BodyHandlers.discarding()).statusCode() < FIRST_UNHEALTHY_STATUS;
+            if (!(url.toURL().openConnection() instanceof HttpURLConnection http)) {
+                return false;
+            }
+            connection = http;
+            connection.setConnectTimeout(HTTP_TIMEOUT_MILLIS);
+            connection.setReadTimeout(HTTP_TIMEOUT_MILLIS);
+            connection.setInstanceFollowRedirects(false);
+            connection.setRequestMethod("GET");
+            status = connection.getResponseCode();
+            return status >= 0 && status < FIRST_UNHEALTHY_STATUS;
         } catch (IOException | RuntimeException e) {
             return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
+        } finally {
+            if (connection != null) {
+                closeStreams(connection, status);
+                connection.disconnect();
+            }
+        }
+    }
+
+    private static void closeStreams(HttpURLConnection connection, int status) {
+        if (status >= 0 && status < 400) {
+            try {
+                closeQuietly(connection.getInputStream());
+            } catch (IOException ignored) {
+            }
+        }
+        closeQuietly(connection.getErrorStream());
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+            }
         }
     }
 }

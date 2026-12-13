@@ -48,7 +48,8 @@ public class ProcessCommandRunner implements CommandRunnerPort {
                     ? null
                     : new AsyncSink<>("ato-command-log-consumer", onLogLine)) {
                 Process runningProcess = process;
-                Thread outputReader = Thread.ofVirtual()
+                Thread outputReader = Thread.ofPlatform()
+                        .daemon(true)
                         .name("ato-command-output-reader")
                         .start(() -> readOutput(runningProcess, logSink, captured, outputFailure));
                 if (!process.waitFor(spec.timeout().toMillis(), TimeUnit.MILLISECONDS)) {

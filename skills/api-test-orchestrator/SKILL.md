@@ -16,7 +16,7 @@ For migrating an existing suite or squeezing maximum speed out of low-CPU CI run
 3. It runs Karate over the feature paths from the command line, else from `karate.defaultPaths` (default `src/test/java`).
 4. It stops the apps and mocks, prints `[engine] features=... failed=...` and exits 0 only if every scenario passed and no app crashed.
 
-Normal use is the runner image (Corretto 27, `-XX:+UseCompactObjectHeaders` enabled by default unless overridden in `JAVA_OPTS`), which contains the CLI jar and the MySQL driver. Its entrypoint runs `java $JAVA_OPTS -cp "$ATO_CLASSPATH" ...ApiTestOrchestratorCli "$@"`, so arguments are CLI options. The default `ATO_CLASSPATH` includes `/mocks`, `/shareutils` and `/app`, so `classpath:foo.feature` finds `/mocks/foo.feature`. With no arguments it runs `--config /app/api-test-orchestrator.yml`.
+Normal use is the runner image (Corretto 27, with low-memory CI defaults `-XX:+UseCompactObjectHeaders -XX:+UseSerialGC -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=20 -XX:MaxRAMPercentage=15 -XX:MaxNewSize=64m -XX:MetaspaceSize=48m -Xss384k` plus `-XX:TieredStopAtLevel=1` on `<= 2` effective cgroup CPUs, all overridable via `JAVA_OPTS`), which contains the CLI jar and the MySQL driver. Its entrypoint runs `java $JAVA_OPTS -cp "$ATO_CLASSPATH" ...ApiTestOrchestratorCli "$@"`, so arguments are CLI options. The default `ATO_CLASSPATH` includes `/mocks`, `/shareutils` and `/app`, so `classpath:foo.feature` finds `/mocks/foo.feature`. With no arguments it runs `--config /app/api-test-orchestrator.yml`.
 
 ```bash
 docker run --rm -v "$PWD":/work -w /work ghcr.io/nrngnl/api-test-orchestrator:latest --config /work/ato.yml /work/features
@@ -81,9 +81,9 @@ examples/orders-billing/run.sh workers   # --worker 1 and --worker 2 in parallel
 
 With per-worker MySQL, run each suite container on that worker's Compose network (`--network ato-w3_default`) and without `--worker`, and leave out `databases`. ato then leaves every name alone.
 
-**Shards or workers.** `--shard k/n` splits the feature files across CI runners. `--worker n` isolates databases. They combine: run shard k of n, each with its own worker number when shards share one MySQL.
+**Shards, dynamic queues, or workers.** `--shard k/n` splits the feature files statically across CI runners. `--queue-dir <dir>` distributes features dynamically (longest-first, atomic claim) across workers sharing a directory for zero idle tail and O(1) per-feature heap retention. `--worker n` isolates databases. Combine `--worker n` with either `--shard k/n` or `--queue-dir <dir>` when workers share one MySQL.
 
-**Threads.** `--threads n` overrides `karate.threads` (default 1) and must be at least 1. Several scenarios running at once in one process share fixed mock ports and the process-wide mock registry (see pitfalls). Keep 1 unless mocks use dynamic ports or distinct fixed ports per scenario.
+**Threads.** `--threads n` overrides `karate.threads` (default 1) and must be at least 1. When `threads > 1` on filesystem paths without `--shard`/`--queue-dir`, ato automatically sorts features longest-first. Several scenarios running at once in one process share fixed mock ports and the process-wide mock registry (see pitfalls). Keep 1 unless mocks use dynamic ports or distinct fixed ports per scenario.
 
 ## Apps
 
@@ -234,7 +234,15 @@ java -jar api-test-orchestrator.jar --config ato.yml --shard 2/4 \
 ```
 
 - Features are assigned longest first to the shard with the least total so far. A feature missing from `--timings` is weighted by file byte size (calibrated against known timings when present). Every runner computes the same split.
-- `--timings` is a JSON object of path to seconds, relative to the working directory: `{"features/a.feature": 12.5}`. `--write-timings` merges the durations of the features that ran into a file. Merge the shard files for the next run with `jq -S -s add timings-*.json > timings.json`.
+- `--timings` is a JSON object of path to seconds, relative to the working directory: `{"features/a.feature": 12.5}`. `--write-timings` safely merges feature durations using a file lock and atomic rename. Merge separate shard files with `jq -S -s add timings-*.json > timings.json`.
+
+Dynamic work-stealing queue across parallel workers on a shared directory (`--queue-dir` cannot be combined with `--shard` or `classpath:` paths):
+
+```bash
+java -jar api-test-orchestrator.jar --config ato.yml \
+  --worker 1 --queue-dir /shared/queue \
+  --timings /shared/timings.json --write-timings /shared/timings.json features/
+```
 
 CI matrix:
 

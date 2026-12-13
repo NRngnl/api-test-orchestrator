@@ -56,6 +56,25 @@ class RequestLogCorrelatorTest {
         assertEquals("req-5", correlator.lastRequestLogs().getFirst().requestId());
     }
 
+    @Test
+    void capsStoredEventsPerRequestIdAndRetainsMostRecent() {
+        RequestLogCorrelator correlator = new RequestLogCorrelator(4);
+        int overflow = 50;
+        int total = RequestLogCorrelator.MAX_EVENTS_PER_REQUEST + overflow;
+        correlator.accept(event("REQUEST", "constant-id", "/api/v1/stream", 200));
+        for (int i = 1; i < total; i++) {
+            correlator.accept(event("line-" + i, "constant-id", null, null));
+        }
+
+        var latest = correlator.lastRequestLogs();
+        assertEquals(RequestLogCorrelator.MAX_EVENTS_PER_REQUEST, latest.size());
+        assertEquals("line-" + overflow, latest.getFirst().message());
+        assertEquals("line-" + (total - 1), latest.getLast().message());
+
+        var byUrl = correlator.findByFailureUrl("http://localhost:1323/api/v1/stream").orElseThrow();
+        assertEquals(latest, byUrl);
+    }
+
     private static LogEvent event(String message, String requestId, String uri, Integer status) {
         return new LogEvent(
                 Instant.now(),

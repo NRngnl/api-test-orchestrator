@@ -52,8 +52,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.Socket;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -76,12 +78,13 @@ public final class PooledHttpClientFactory implements HttpClientFactory, AutoClo
     private static final ScopedValue<ConnectionConfig> ACTIVE_CONNECTION_CONFIG = ScopedValue.newInstance();
     private static final ConnectionConfig DEFAULT_CONNECTION_CONFIG = connectionConfig(DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
     private static final RequestConfig DEFAULT_REQUEST_CONFIG = requestConfig(DEFAULT_TIMEOUT_MS, true);
-    private static final TlsSocketStrategy SHARED_TRUST_ALL_TLS = createTrustAllTlsStrategy();
     private static final HttpRequestInterceptor REQUEST_INTERCEPTOR = PooledHttpClientFactory::interceptRequest;
 
     private final int maxPerRoute;
     private final int maxTotal;
-    private final ClientPool defaultPool;
+    private final LazyTlsSocketStrategy defaultTlsStrategy = new LazyTlsSocketStrategy();
+    private final Object defaultPoolLock = new Object();
+    private volatile ClientPool defaultPool;
     private final Object trustAllLock = new Object();
     private volatile ClientPool trustAllPool;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -94,7 +97,6 @@ public final class PooledHttpClientFactory implements HttpClientFactory, AutoClo
         int effectiveThreads = Math.max(1, threads);
         this.maxPerRoute = Math.max(64, effectiveThreads * 4);
         this.maxTotal = Math.max(128, this.maxPerRoute * 2);
-        this.defaultPool = createPool(DefaultClientTlsStrategy.createSystemDefault());
     }
 
     private ClientPool createPool(TlsSocketStrategy tlsStrategy) {
@@ -125,18 +127,45 @@ public final class PooledHttpClientFactory implements HttpClientFactory, AutoClo
 
     private CloseableHttpClient clientFor(boolean trustAllSsl) {
         if (!trustAllSsl) {
-            return defaultPool.client();
+            ClientPool pool = defaultPool;
+            if (pool != null) {
+                return pool.client();
+            }
+            synchronized (defaultPoolLock) {
+                if (closed.get()) {
+                    return null;
+                }
+                if (defaultPool == null) {
+                    defaultPool = createPool(defaultTlsStrategy);
+                }
+                return defaultPool.client();
+            }
         }
         ClientPool pool = trustAllPool;
         if (pool != null) {
             return pool.client();
         }
         synchronized (trustAllLock) {
+            if (closed.get()) {
+                return null;
+            }
             if (trustAllPool == null) {
-                trustAllPool = createPool(SHARED_TRUST_ALL_TLS);
+                trustAllPool = createPool(TrustAllTlsHolder.INSTANCE);
             }
             return trustAllPool.client();
         }
+    }
+
+    boolean isDefaultPoolInitialized() {
+        return defaultPool != null;
+    }
+
+    boolean isTrustAllPoolInitialized() {
+        return trustAllPool != null;
+    }
+
+    boolean isDefaultTlsInitialized() {
+        return defaultTlsStrategy.isInitialized();
     }
 
     @Override
@@ -159,10 +188,52 @@ public final class PooledHttpClientFactory implements HttpClientFactory, AutoClo
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
-            defaultPool.close();
-            ClientPool trustPool = trustAllPool;
+            ClientPool defPool;
+            synchronized (defaultPoolLock) {
+                defPool = defaultPool;
+                defaultPool = null;
+            }
+            if (defPool != null) {
+                defPool.close();
+            }
+            ClientPool trustPool;
+            synchronized (trustAllLock) {
+                trustPool = trustAllPool;
+                trustAllPool = null;
+            }
             if (trustPool != null) {
                 trustPool.close();
+            }
+        }
+    }
+
+    private static final class TrustAllTlsHolder {
+        private static final TlsSocketStrategy INSTANCE = createTrustAllTlsStrategy();
+    }
+
+    private static final class LazyTlsSocketStrategy implements TlsSocketStrategy {
+        private volatile TlsSocketStrategy delegate;
+
+        @Override
+        public SSLSocket upgrade(
+                Socket socket, String target, int port, Object attachment, HttpContext context) throws IOException {
+            return delegate().upgrade(socket, target, port, attachment, context);
+        }
+
+        private boolean isInitialized() {
+            return delegate != null;
+        }
+
+        private TlsSocketStrategy delegate() {
+            TlsSocketStrategy existing = delegate;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (this) {
+                if (delegate == null) {
+                    delegate = DefaultClientTlsStrategy.createSystemDefault();
+                }
+                return delegate;
             }
         }
     }
@@ -474,6 +545,9 @@ public final class PooledHttpClientFactory implements HttpClientFactory, AutoClo
                 context.setAttribute(INVOCATION_ATTRIBUTE, invocation);
                 ConnectionConfig connConfig = this.cachedConnectionConfig;
                 CloseableHttpClient activeClient = clientFor(this.trustAllSsl);
+                if (activeClient == null) {
+                    return invokeWithOneShotFallback(request);
+                }
                 HttpResponse response;
                 if (connConfig == DEFAULT_CONNECTION_CONFIG) {
                     response = activeClient.execute(

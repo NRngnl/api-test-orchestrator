@@ -17,13 +17,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
 final class SuiteSplit {
     private static final String CLASSPATH_PREFIX = "classpath:";
     private static final String DEFAULT_OUTPUT_DIR = "target/karate-reports";
+    private static final Pattern LINE_SELECTOR = Pattern.compile("(?<=\\.feature):\\d+$");
     private static final double MILLIS_PER_SECOND = 1000.0;
     private static final double BYTES_PER_KIB = 1024.0;
     private static final double DEFAULT_BASE_SECONDS = 1.0;
+
+    private record DiscoveredFeatures(Map<String, Long> sizesByKey, FeatureTimings effective) {
+    }
 
     private SuiteSplit() {
     }
@@ -43,10 +48,33 @@ final class SuiteSplit {
         return Path.of(root).resolve(String.join("-", parts)).toString();
     }
 
-    static List<String> select(List<String> paths, ShardSpec shard, Path timingsFile, Path workingDir) throws IOException {
+    static boolean hasClasspathPath(List<String> paths) {
+        return paths.stream().anyMatch(entry -> entry.startsWith(CLASSPATH_PREFIX));
+    }
+
+    static boolean hasLineSelector(List<String> paths) {
+        return paths.stream().anyMatch(entry -> LINE_SELECTOR.matcher(entry).find());
+    }
+
+    static void requireFilesystemPaths(List<String> paths, String option) {
         paths.stream().filter(entry -> entry.startsWith(CLASSPATH_PREFIX)).findFirst().ifPresent(entry -> {
-            throw new IllegalArgumentException("--shard needs feature files on disk, but got " + entry);
+            throw new IllegalArgumentException(option + " needs feature files on disk, but got " + entry);
         });
+    }
+
+    static List<String> select(List<String> paths, ShardSpec shard, Path timingsFile, Path workingDir) throws IOException {
+        requireFilesystemPaths(paths, "--shard");
+        DiscoveredFeatures discovered = discover(paths, timingsFile, workingDir);
+        return ShardPlanner.select(discovered.sizesByKey().keySet(), discovered.effective(), shard);
+    }
+
+    static List<String> orderLongestFirst(List<String> paths, Path timingsFile, Path workingDir) throws IOException {
+        requireFilesystemPaths(paths, "feature ordering");
+        DiscoveredFeatures discovered = discover(paths, timingsFile, workingDir);
+        return ShardPlanner.longestFirst(discovered.sizesByKey().keySet(), discovered.effective());
+    }
+
+    private static DiscoveredFeatures discover(List<String> paths, Path timingsFile, Path workingDir) throws IOException {
         List<Path> files = FeatureFileLocator.locate(paths);
         Map<String, Long> sizesByKey = new LinkedHashMap<>(files.size());
         for (Path file : files) {
@@ -54,7 +82,7 @@ final class SuiteSplit {
         }
         FeatureTimings timings = timingsFile == null ? FeatureTimings.empty() : TimingsFile.read(timingsFile);
         FeatureTimings effective = estimateMissing(sizesByKey, timings);
-        return ShardPlanner.select(sizesByKey.keySet(), effective, shard);
+        return new DiscoveredFeatures(sizesByKey, effective);
     }
 
     static void writeTimings(Path file, List<FeatureRunResult> features, Path workingDir) throws IOException {

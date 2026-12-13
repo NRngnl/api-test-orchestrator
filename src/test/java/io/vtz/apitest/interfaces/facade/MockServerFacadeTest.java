@@ -112,6 +112,37 @@ class MockServerFacadeTest {
         assertEquals(List.of(39990, 39991), port.reservedPorts);
     }
 
+    @Test
+    void looksUpEnvironmentVariablesOnlyWhenSslOptionsOmitCertificates() {
+        RecordingMockServerPort port = new RecordingMockServerPort();
+        List<String> lookedUp = new ArrayList<>();
+        MockServerFacade facade = new MockServerFacade(
+                port,
+                key -> {
+                    lookedUp.add(key);
+                    return "/env/" + key;
+                },
+                StopMode.FAST,
+                false);
+
+        facade.start(Map.of("mock", "classpath:plain.feature", "port", 39992));
+        facade.start("classpath:dynamic.feature");
+        facade.start(Map.of(
+                "mock", "classpath:explicit-tls.feature",
+                "port", 39993,
+                "ssl", true,
+                "cert", "/explicit/mock.crt",
+                "key", "/explicit/mock.key"));
+
+        assertEquals(List.of(), lookedUp);
+
+        facade.start(Map.of("mock", "classpath:env-tls.feature", "port", 39994, "ssl", true));
+
+        assertEquals(List.of("ATO_MOCK_SSL_CERT_PATH", "ATO_MOCK_SSL_KEY_PATH"), lookedUp);
+        assertEquals("/env/ATO_MOCK_SSL_CERT_PATH", port.lastSpec.certPath());
+        assertEquals("/env/ATO_MOCK_SSL_KEY_PATH", port.lastSpec.keyPath());
+    }
+
     private static class RecordingMockServerPort implements MockServerPort {
         private MockServerSpec lastSpec;
         private List<RunningMockServer> runningServers = List.of();

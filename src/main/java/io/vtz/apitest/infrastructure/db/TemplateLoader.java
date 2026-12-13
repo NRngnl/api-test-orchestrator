@@ -61,8 +61,11 @@ final class TemplateLoader {
             }
             files.add(new LoadedFile(file.name(), content, inspection.mayMutateSession()));
         }
+        Sql.execute(connection, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
         Sql.execute(connection, "SET SESSION innodb_lock_wait_timeout = " + RELOAD_LOCK_WAIT_TIMEOUT_SECONDS);
-        Sql.update(connection, "DELETE FROM " + RECORDS + " WHERE template_name = ?", template);
+        if (!recorded.isEmpty()) {
+            Sql.update(connection, "DELETE FROM " + RECORDS + " WHERE template_name = ?", template);
+        }
         Sql.execute(connection, "SET SESSION FOREIGN_KEY_CHECKS = 0");
         Sql.execute(connection, "DROP DATABASE IF EXISTS " + Sql.quote(template));
         Sql.execute(connection, "CREATE DATABASE " + Sql.quote(template));

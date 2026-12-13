@@ -12,6 +12,46 @@ truthy() {
   esac
 }
 
+effective_cpus() {
+  local host_cpus quota period quota_cpus
+  host_cpus="$(nproc 2>/dev/null || echo 2)"
+  case "$host_cpus" in
+    '' | *[!0-9]*) host_cpus=2 ;;
+  esac
+  if [ "$host_cpus" -lt 1 ]; then
+    host_cpus=1
+  fi
+
+  quota_cpus="$host_cpus"
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    read -r quota period < /sys/fs/cgroup/cpu.max || true
+    case "${quota:-}:${period:-}" in
+      *[!0-9:]* | :* | *: | *:0) ;;
+      *) quota_cpus=$(( (quota + period - 1) / period )) ;;
+    esac
+  elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+    read -r quota < /sys/fs/cgroup/cpu/cpu.cfs_quota_us || true
+    read -r period < /sys/fs/cgroup/cpu/cpu.cfs_period_us || true
+    case "${quota:-}:${period:-}" in
+      *[!0-9:]* | :* | *: | *:0) ;;
+      *)
+        if [ "$quota" -gt 0 ]; then
+          quota_cpus=$(( (quota + period - 1) / period ))
+        fi
+        ;;
+    esac
+  fi
+
+  if [ "$quota_cpus" -lt 1 ]; then
+    quota_cpus=1
+  fi
+  if [ "$quota_cpus" -lt "$host_cpus" ]; then
+    echo "$quota_cpus"
+  else
+    echo "$host_cpus"
+  fi
+}
+
 cert_path="${ATO_MOCK_SSL_CERT_PATH:-}"
 key_path="${ATO_MOCK_SSL_KEY_PATH:-}"
 
@@ -48,18 +88,77 @@ if [ -n "${JAVA_OPTS:-}" ]; then
 fi
 
 has_compact_headers=false
+has_gc=false
+has_min_heap_free=false
+has_max_heap_free=false
+has_max_ram=false
+has_max_new_size=false
+has_metaspace_size=false
+has_xss=false
+has_tiered=false
+
 for opt in "${java_opts[@]+"${java_opts[@]}"}"; do
   case "$opt" in
     -XX:+UseCompactObjectHeaders | -XX:-UseCompactObjectHeaders)
       has_compact_headers=true
-      break
+      ;;
+    -XX:+Use*GC | -XX:-UseSerialGC)
+      has_gc=true
+      ;;
+    -XX:MinHeapFreeRatio=*)
+      has_min_heap_free=true
+      ;;
+    -XX:MaxHeapFreeRatio=*)
+      has_max_heap_free=true
+      ;;
+    -Xmx* | -XX:MaxHeapSize=* | -XX:MaxRAMPercentage=* | -XX:MaxRAM=*)
+      has_max_ram=true
+      ;;
+    -XX:MaxNewSize=* | -XX:NewSize=* | -Xmn*)
+      has_max_new_size=true
+      ;;
+    -XX:MetaspaceSize=*)
+      has_metaspace_size=true
+      ;;
+    -Xss* | -XX:ThreadStackSize=*)
+      has_xss=true
+      ;;
+    -XX:TieredStopAtLevel=* | -XX:-TieredCompilation | -XX:+TieredCompilation)
+      has_tiered=true
       ;;
   esac
 done
 
+default_opts=()
 if [ "$has_compact_headers" = false ]; then
-  java_opts=(-XX:+UseCompactObjectHeaders "${java_opts[@]+"${java_opts[@]}"}")
+  default_opts+=(-XX:+UseCompactObjectHeaders)
 fi
+if [ "$has_gc" = false ]; then
+  default_opts+=(-XX:+UseSerialGC)
+fi
+if [ "$has_min_heap_free" = false ]; then
+  default_opts+=(-XX:MinHeapFreeRatio=10)
+fi
+if [ "$has_max_heap_free" = false ]; then
+  default_opts+=(-XX:MaxHeapFreeRatio=20)
+fi
+if [ "$has_max_ram" = false ]; then
+  default_opts+=(-XX:MaxRAMPercentage=15)
+fi
+if [ "$has_gc" = false ] && [ "$has_max_new_size" = false ]; then
+  default_opts+=(-XX:MaxNewSize=64m)
+fi
+if [ "$has_metaspace_size" = false ]; then
+  default_opts+=(-XX:MetaspaceSize=48m)
+fi
+if [ "$has_xss" = false ]; then
+  default_opts+=(-Xss384k)
+fi
+if [ "$has_tiered" = false ] && [ "$(effective_cpus)" -le 2 ]; then
+  default_opts+=(-XX:TieredStopAtLevel=1)
+fi
+
+java_opts=("${default_opts[@]+"${default_opts[@]}"}" "${java_opts[@]+"${java_opts[@]}"}")
 
 exec java "${java_opts[@]+"${java_opts[@]}"}" \
   -cp "${ATO_CLASSPATH:-/app/api-test-orchestrator.jar:/app/lib/*:/mocks:/shareutils:/app}" \

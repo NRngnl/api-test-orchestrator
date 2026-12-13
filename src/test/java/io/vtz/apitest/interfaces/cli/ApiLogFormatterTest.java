@@ -148,8 +148,11 @@ class ApiLogFormatterTest {
 
     @Test
     void highlightsSqlValueContainingJsonEscapes() {
-        String line = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"sql\":\"SELECT \\\"x\\\"\"}");
-        assertHighlighted(line, "SELECT \\\"x\\\"");
+        String quotes = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"sql\":\"SELECT \\\"x\\\"\"}");
+        assertHighlighted(quotes, "SELECT \\\"x\\\"");
+
+        String backslashAndNewline = apiLine("{\"level\":\"INFO\",\"msg\":\"SQL\",\"sql\":\"SELECT 'a\\\\b'\\nWHERE 1=1\"}");
+        assertHighlighted(backslashAndNewline, "SELECT 'a\\\\b'\\nWHERE 1=1");
     }
 
     @Test

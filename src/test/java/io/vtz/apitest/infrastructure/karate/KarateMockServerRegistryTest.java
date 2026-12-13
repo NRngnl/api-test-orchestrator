@@ -27,7 +27,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -283,6 +285,77 @@ class KarateMockServerRegistryTest {
                 assertTrue(readHttpResponseBody(persistent.getInputStream()).contains("\"seq\":\"2\""));
                 assertTrue(readHttpResponseBody(persistent.getInputStream()).contains("\"seq\":\"3\""));
             }
+        } finally {
+            registry.stopAll();
+        }
+    }
+
+    @Test
+    void ephemeralMocksDoNotLeakPortLocksOrRunListenerGoneProbeAndColdFixedPortBindsOptimistically() throws IOException {
+        String feature = Path.of("src/test/resources/mock/simple-mock.feature").toAbsolutePath().toString();
+        AtomicInteger awaitBindableCalls = new AtomicInteger();
+        AtomicInteger awaitListenerGoneCalls = new AtomicInteger();
+        MockPortGate countingGate = new MockPortGate() {
+            @Override
+            void awaitBindable(int port, BooleanSupplier aborted) {
+                awaitBindableCalls.incrementAndGet();
+                super.awaitBindable(port, aborted);
+            }
+
+            @Override
+            void awaitListenerGone(int port) {
+                awaitListenerGoneCalls.incrementAndGet();
+                super.awaitListenerGone(port);
+            }
+        };
+        KarateMockServerRegistry registry = new KarateMockServerRegistry(countingGate);
+        try {
+            for (int i = 0; i < 32; i++) {
+                RunningMockServer dynamic = registry.start(MockServerSpec.dynamicPort(feature, StopMode.FAST, false));
+                registry.stop(dynamic.id());
+                assertTrue(MockPortProbe.isConnectRefused(dynamic.port()));
+                assertTrue(MockPortProbe.isPortFree(dynamic.port()));
+            }
+            assertEquals(0, registry.portLockCount());
+            assertEquals(0, awaitListenerGoneCalls.get());
+            assertEquals(0, awaitBindableCalls.get());
+
+            int fixedPort = availablePort();
+            RunningMockServer fixed = registry.start(spec(feature, fixedPort));
+            assertEquals(1, registry.portLockCount());
+            assertEquals(0, awaitBindableCalls.get());
+
+            registry.stop(fixed.id());
+            assertEquals(1, awaitListenerGoneCalls.get());
+        } finally {
+            registry.stopAll();
+            registry.closeReservations();
+        }
+    }
+
+    @Test
+    void boundsFeatureCacheSizeAndAvoidsGlobalEventExecutorThread(@TempDir Path tempDir) throws IOException {
+        KarateMockServerRegistry registry = new KarateMockServerRegistry();
+        try {
+            for (int i = 0; i < 70; i++) {
+                Path feature = Files.writeString(tempDir.resolve("bounded-" + i + ".feature"), """
+                        Feature: bounded-%d
+                        Scenario: pathMatches('/ok')
+                        * def response = { id: %d }
+                        """.formatted(i, i));
+                NettyMockServer.prepare(MockServerSpec.dynamicPort(feature.toString(), StopMode.FAST, false))
+                        .handler()
+                        .releaseHttpClientsIfIdle();
+            }
+            assertTrue(NettyMockServer.featureCacheSize() <= 64,
+                    "expected feature cache <= 64, got " + NettyMockServer.featureCacheSize());
+
+            String feature = Path.of("src/test/resources/mock/simple-mock.feature").toAbsolutePath().toString();
+            RunningMockServer running = registry.start(MockServerSpec.dynamicPort(feature, StopMode.FAST, false));
+            registry.stop(running.id());
+            boolean hasGlobalEventExecutor = Thread.getAllStackTraces().keySet().stream()
+                    .anyMatch(thread -> thread.getName().startsWith("globalEventExecutor"));
+            assertFalse(hasGlobalEventExecutor);
         } finally {
             registry.stopAll();
         }

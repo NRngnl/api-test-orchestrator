@@ -15,6 +15,7 @@ import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SuiteSplitTest {
@@ -91,6 +92,49 @@ class SuiteSplitTest {
 
         assertEquals(List.of("features/a-tiny.feature"), shard1);
         assertEquals(List.of("features/b-huge.feature", "features/c-huge.feature"), shard2);
+    }
+
+    @Test
+    void orderLongestFirstSortsByTimingsAndCalibratedSizes() throws IOException {
+        Path featuresDir = Files.createDirectories(directory.resolve("features"));
+        Path fast = writeSizedFeature(featuresDir.resolve("a-fast.feature"), 1_000);
+        Path slowest = writeSizedFeature(featuresDir.resolve("b-slowest.feature"), 200);
+        writeSizedFeature(featuresDir.resolve("c-new-medium.feature"), 5_000);
+
+        Path timingsFile = Files.writeString(directory.resolve("timings.json"), """
+                {
+                  "%s": 1.0,
+                  "%s": 30.0
+                }
+                """.formatted(
+                FeatureKey.of(fast, directory),
+                FeatureKey.of(slowest, directory)));
+
+        List<String> ordered = SuiteSplit.orderLongestFirst(List.of(featuresDir.toString()), timingsFile, directory);
+
+        assertEquals(
+                List.of("features/c-new-medium.feature", "features/b-slowest.feature", "features/a-fast.feature"),
+                ordered);
+    }
+
+    @Test
+    void orderLongestFirstUsesFileSizeWhenNoTimingsFileIsGiven() throws IOException {
+        Path featuresDir = Files.createDirectories(directory.resolve("features"));
+        writeSizedFeature(featuresDir.resolve("a-small.feature"), 100);
+        writeSizedFeature(featuresDir.resolve("b-large.feature"), 10_000);
+        writeSizedFeature(featuresDir.resolve("c-medium.feature"), 2_000);
+
+        List<String> ordered = SuiteSplit.orderLongestFirst(List.of(featuresDir.toString()), null, directory);
+
+        assertEquals(
+                List.of("features/b-large.feature", "features/c-medium.feature", "features/a-small.feature"),
+                ordered);
+    }
+
+    @Test
+    void orderLongestFirstRejectsClasspathPaths() {
+        assertThrows(IllegalArgumentException.class,
+                () -> SuiteSplit.orderLongestFirst(List.of("classpath:features"), null, directory));
     }
 
     private static Path writeSizedFeature(Path path, int payloadBytes) throws IOException {

@@ -65,6 +65,28 @@ class ConsoleAppEventsTest {
     }
 
     @Test
+    void boundsBufferedLatestRequestLogsAcrossManyRequestsAndHighVolumeRequest() {
+        ConsoleAppEvents events = events(true);
+
+        for (int i = 0; i < 20; i++) {
+            events.stdout("api", event("req-" + i, "REQUEST", "/batch/" + i));
+        }
+        for (int i = 0; i < 300; i++) {
+            events.stdout("api", event("req-final", "step-" + i, "/final"));
+        }
+
+        events.printLatestRequestLogs(List.of(FakeApps.app("api")));
+        List<String> lines = out.toString(StandardCharsets.UTF_8).lines().toList();
+
+        assertEquals(257, lines.size());
+        assertEquals("[api] latest request logs:", lines.getFirst());
+        assertFalse(lines.stream().anyMatch(line -> line.contains("/batch/")));
+        assertFalse(lines.stream().anyMatch(line -> line.contains("step-0 ")));
+        assertTrue(lines.get(1).contains("step-44 "));
+        assertTrue(lines.getLast().contains("step-299 "));
+    }
+
+    @Test
     void skipsFormattingForRejectedEventsWhenFailedOnlyIsFalse() {
         FrameworkConfig.Logging logging = new FrameworkConfig.Logging();
         logging.colors = false;

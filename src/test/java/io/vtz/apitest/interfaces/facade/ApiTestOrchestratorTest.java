@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ApiTestOrchestratorTest {
     @Test
@@ -42,6 +44,20 @@ class ApiTestOrchestratorTest {
 
             assertEquals(port, started.port());
             assertEquals(1, orchestrator.mocks().runningServers().size());
+        }
+    }
+
+    @Test
+    void lazilyInitializesProcessFacadeAndDelegatesHelpersExecCmd() {
+        try (ApiTestOrchestrator orchestrator = new ApiTestOrchestrator(new FrameworkConfig())) {
+            assertFalse(orchestrator.isProcessFacadeInitialized());
+            FeatureBridge helpers = orchestrator.helpers();
+            assertFalse(orchestrator.isProcessFacadeInitialized());
+
+            String output = helpers.execCmd(Map.of("args", List.of("/bin/sh", "-c", "echo ready"))).output().trim();
+
+            assertEquals("ready", output);
+            assertTrue(orchestrator.isProcessFacadeInitialized());
         }
     }
 

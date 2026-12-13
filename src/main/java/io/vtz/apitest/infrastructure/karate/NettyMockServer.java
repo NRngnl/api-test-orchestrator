@@ -8,7 +8,9 @@ import io.karatelabs.http.HttpRequest;
 import io.karatelabs.http.HttpResponse;
 import io.karatelabs.http.HttpUtils;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.AdaptiveByteBufAllocator;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -24,6 +26,7 @@ import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.SingleThreadEventLoop;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioIoHandler;
@@ -51,7 +54,7 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.concurrent.GlobalEventExecutor;
+import io.netty.util.concurrent.Promise;
 import io.netty.util.concurrent.ScheduledFuture;
 import io.vtz.apitest.domain.mock.MockServerSpec;
 import io.vtz.apitest.domain.mock.StopMode;
@@ -71,10 +74,10 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -84,6 +87,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 final class NettyMockServer {
     private static final Logger LOG = LoggerFactory.getLogger(NettyMockServer.class);
@@ -94,9 +98,11 @@ final class NettyMockServer {
     private static final long FAST_CHANNELS_CLOSE_MILLIS = 1_000;
     private static final long SELF_SIGNED_VALIDITY_MILLIS = 365L * 24 * 60 * 60 * 1000;
     private static final int DEFAULT_WORKER_THREADS = 2;
+    private static final int MAX_CACHE_ENTRIES = 64;
+    private static final ByteBufAllocator HEAP_ADAPTIVE_ALLOCATOR = new AdaptiveByteBufAllocator(false);
 
-    private static final ConcurrentHashMap<FeatureCacheKey, Feature> FEATURE_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<PemCacheKey, SslContext> PEM_SSL_CACHE = new ConcurrentHashMap<>();
+    private static final BoundedCache<FeatureCacheKey, Feature> FEATURE_CACHE = new BoundedCache<>(MAX_CACHE_ENTRIES);
+    private static final BoundedCache<PemCacheKey, SslContext> PEM_SSL_CACHE = new BoundedCache<>(MAX_CACHE_ENTRIES);
     private static final Object SELF_SIGNED_LOCK = new Object();
     private static volatile SslContext cachedSelfSignedSslContext;
 
@@ -151,7 +157,7 @@ final class NettyMockServer {
     }
 
     private final Channel serverChannel;
-    private final ChannelGroup acceptedChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    private final ChannelGroup acceptedChannels = new DefaultChannelGroup(SharedLoops.BOSS.next());
     private final ExecutorService handlers = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("ato-mock-handler-", 0).factory());
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -191,6 +197,8 @@ final class NettyMockServer {
                 .group(SharedLoops.BOSS, SharedLoops.WORKERS)
                 .channel(NioServerSocketChannel.class)
                 .option(ChannelOption.SO_REUSEADDR, true)
+                .option(ChannelOption.ALLOCATOR, HEAP_ADAPTIVE_ALLOCATOR)
+                .childOption(ChannelOption.ALLOCATOR, HEAP_ADAPTIVE_ALLOCATOR)
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel channel) {
@@ -262,7 +270,7 @@ final class NettyMockServer {
     void stop(StopMode mode) {
         closed.set(true);
         if (serverChannel != null) {
-            serverChannel.close().awaitUninterruptibly(STOP_TIMEOUT_MILLIS);
+            closeServerChannel(serverChannel);
         }
         acceptedChannels.close().awaitUninterruptibly(
                 mode == StopMode.WAIT ? STOP_TIMEOUT_MILLIS : FAST_CHANNELS_CLOSE_MILLIS);
@@ -272,6 +280,23 @@ final class NettyMockServer {
             activeHandler.get().releaseHttpClients();
         } else {
             activeHandler.get().releaseHttpClientsIfIdle();
+        }
+    }
+
+    private static void closeServerChannel(Channel serverChannel) {
+        serverChannel.close().awaitUninterruptibly(STOP_TIMEOUT_MILLIS);
+        if (serverChannel.eventLoop() instanceof SingleThreadEventLoop eventLoop) {
+            Promise<Void> flushed = eventLoop.newPromise();
+            eventLoop.execute(() -> {
+                Runnable completeAfterSelect = () -> eventLoop.execute(() -> flushed.trySuccess(null));
+                if (serverChannel.isRegistered()) {
+                    serverChannel.deregister().addListener(ignored ->
+                            eventLoop.executeAfterEventLoopIteration(completeAfterSelect));
+                } else {
+                    eventLoop.executeAfterEventLoopIteration(completeAfterSelect);
+                }
+            });
+            flushed.awaitUninterruptibly(STOP_TIMEOUT_MILLIS);
         }
     }
 
@@ -293,12 +318,20 @@ final class NettyMockServer {
         return SharedLoops.WORKERS;
     }
 
+    static int featureCacheSize() {
+        return FEATURE_CACHE.size();
+    }
+
+    static int pemSslCacheSize() {
+        return PEM_SSL_CACHE.size();
+    }
+
     private static Feature loadFeature(String featurePath) {
         Resource resource = Resource.path(featurePath);
         long lastModified = resource.getLastModified();
         long size = localFileSize(resource);
         FeatureCacheKey key = new FeatureCacheKey(featurePath, lastModified, size);
-        return FEATURE_CACHE.computeIfAbsent(key, ignored -> Feature.read(resource));
+        return FEATURE_CACHE.getOrCompute(key, ignored -> Feature.read(resource));
     }
 
     private static long localFileSize(Resource resource) {
@@ -332,7 +365,7 @@ final class NettyMockServer {
                     certFile.length(),
                     keyFile.lastModified(),
                     keyFile.length());
-            return PEM_SSL_CACHE.computeIfAbsent(key, ignored -> SslUtils.createNettySslContext(certFile, keyFile));
+            return PEM_SSL_CACHE.getOrCompute(key, ignored -> SslUtils.createNettySslContext(certFile, keyFile));
         }
         return selfSignedSslContext();
     }
@@ -444,6 +477,47 @@ final class NettyMockServer {
                 LOG.debug("could not release mock HTTP clients: {}", e.toString());
             } finally {
                 lock.unlock();
+            }
+        }
+    }
+
+    private static final class BoundedCache<K, V> {
+        private final int maxEntries;
+        private final Map<K, V> entries;
+
+        private BoundedCache(int maxEntries) {
+            this.maxEntries = maxEntries;
+            this.entries = new LinkedHashMap<>(Math.min(maxEntries, 16), 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                    return size() > BoundedCache.this.maxEntries;
+                }
+            };
+        }
+
+        V getOrCompute(K key, Function<K, V> loader) {
+            synchronized (entries) {
+                V existing = entries.get(key);
+                if (existing != null) {
+                    return existing;
+                }
+            }
+            V loaded = loader.apply(key);
+            synchronized (entries) {
+                V existing = entries.get(key);
+                if (existing != null) {
+                    return existing;
+                }
+                if (loaded != null) {
+                    entries.put(key, loaded);
+                }
+                return loaded;
+            }
+        }
+
+        int size() {
+            synchronized (entries) {
+                return entries.size();
             }
         }
     }

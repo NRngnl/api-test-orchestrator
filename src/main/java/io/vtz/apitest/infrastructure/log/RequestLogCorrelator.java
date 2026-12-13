@@ -3,7 +3,7 @@ package io.vtz.apitest.infrastructure.log;
 import io.vtz.apitest.domain.log.LogEvent;
 
 import java.net.URI;
-import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,9 +12,10 @@ import java.util.Optional;
 
 public class RequestLogCorrelator {
     private static final int DEFAULT_MAX_REQUESTS = 128;
+    static final int MAX_EVENTS_PER_REQUEST = 256;
 
     private final int maxRequests;
-    private final Map<String, List<LogEvent>> byRequestId = new LinkedHashMap<>();
+    private final Map<String, ArrayDeque<LogEvent>> byRequestId = new LinkedHashMap<>();
     private final Map<String, String> uriToRequestId = new LinkedHashMap<>();
     private String lastRequestId;
 
@@ -22,7 +23,7 @@ public class RequestLogCorrelator {
         this(DEFAULT_MAX_REQUESTS);
     }
 
-    RequestLogCorrelator(int maxRequests) {
+    public RequestLogCorrelator(int maxRequests) {
         if (maxRequests < 1) {
             throw new IllegalArgumentException("maxRequests must be at least 1");
         }
@@ -34,7 +35,7 @@ public class RequestLogCorrelator {
             return;
         }
         event.requestIdOptional().ifPresent(requestId -> {
-            List<LogEvent> events = byRequestId.get(requestId);
+            ArrayDeque<LogEvent> events = byRequestId.get(requestId);
             if (events == null) {
                 if (byRequestId.size() >= maxRequests) {
                     Iterator<String> oldest = byRequestId.keySet().iterator();
@@ -44,10 +45,13 @@ public class RequestLogCorrelator {
                         uriToRequestId.values().removeIf(evictedRequestId::equals);
                     }
                 }
-                events = new ArrayList<>();
+                events = new ArrayDeque<>(4);
                 byRequestId.put(requestId, events);
             }
-            events.add(event);
+            if (events.size() == MAX_EVENTS_PER_REQUEST) {
+                events.removeFirst();
+            }
+            events.addLast(event);
             lastRequestId = requestId;
             if ("REQUEST".equals(event.message()) && event.uri() != null) {
                 uriToRequestId.put(event.uri(), requestId);
@@ -65,16 +69,19 @@ public class RequestLogCorrelator {
                     .findFirst()
                     .orElse(null);
         }
-        return requestId == null
-                ? Optional.empty()
-                : Optional.of(List.copyOf(byRequestId.getOrDefault(requestId, List.of())));
+        if (requestId == null) {
+            return Optional.empty();
+        }
+        ArrayDeque<LogEvent> events = byRequestId.get(requestId);
+        return Optional.of(events == null ? List.of() : List.copyOf(events));
     }
 
     public synchronized List<LogEvent> lastRequestLogs() {
         if (lastRequestId == null) {
             return List.of();
         }
-        return List.copyOf(byRequestId.getOrDefault(lastRequestId, List.of()));
+        ArrayDeque<LogEvent> events = byRequestId.get(lastRequestId);
+        return events == null ? List.of() : List.copyOf(events);
     }
 
     private static String pathAndQuery(String value) {
