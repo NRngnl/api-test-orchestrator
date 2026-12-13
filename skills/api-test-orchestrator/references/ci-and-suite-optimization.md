@@ -112,12 +112,25 @@ function fn() {
 
 (`ato` also caches parsed config snapshots and shares JDBC pools and pooled HTTP connections process-wide, so `fromEnvironment()` is safe and fast either way, but `callSingle` still minimizes per-scenario JS work.)
 
-### Eliminate blanket per-request `syncReplica()` hooks
-A global `karate.configure("headers", () => { syncReplica(); return {}; })` hook forces two extra JDBC round trips (`SHOW MASTER STATUS` + `SELECT MASTER_POS_WAIT(...)`) before every single HTTP call, including read-only requests and requests after scenarios that did not write to MySQL.
+### Eliminate the 300 ms MySQL `syncReplica()` / `MASTER_POS_WAIT` stall
+When a suite runs against a real MySQL 8.0/8.4 primary + replica and uses `MASTER_POS_WAIT()` / `SOURCE_POS_WAIT()` (e.g., via a `syncReplica()` barrier before HTTP requests or batch jobs), each call can stall **~300 ms** even on `tmpfs` with `sync_binlog=0`.
 
-Instead:
-- Call `syncReplica()` explicitly only after DB fixtures or write endpoints when a subsequent read hits the replica, or gate it on a dirty flag set by your DB write helpers (`insertSafe`, `insertRows`, `dbUpdate`, `truncateTable`, `truncateTables`) and cleared once synced.
-- Keep `syncReplica()` before batch CLI jobs (`execCmd`) only when the batch reads from the replica after test writes.
+This is **not** real replication lag: MySQL 8.0+ defaults to `replica_parallel_workers = 4` and `replica_checkpoint_period = 300` (ms). With parallel applier workers enabled, `MASTER_POS_WAIT` / `SOURCE_POS_WAIT` waits for the coordinator's checkpointed position to advance, which only ticks every 300 ms even though the replica applied the binlog event in < 1 ms.
+
+Fix the replica config first (keeps 100% real asynchronous replication and preserves every test assertion without changing `karate-config.js`):
+
+```ini
+# In the test replica's my.cnf (or pass --replica-checkpoint-period=1 to mysqld)
+replica_checkpoint_period = 1
+```
+
+(`replica_checkpoint_period = 1` works cleanly on both MySQL 8.0 and 8.4; `replica_parallel_workers = 0` also removes the checkpoint timer on MySQL 8.0.)
+
+Be careful before removing or gating a `karate.configure("headers", () => { syncReplica(); return {}; })` hook:
+- **Intra-request replica lag** (an endpoint writes to primary and reads from replica inside the same HTTP request) is still detected either way, because the hook only runs *between* HTTP requests.
+- **Cross-request setup writes** (`POST` in Request 1 followed by `GET` in Request 2): if you gate `syncReplica()` only on Karate's DB helpers (`insertSafe`, `insertRows`, `dbUpdate`, `truncateTable`, `truncateTables`), Request 2 will no longer wait for Request 1's write to replicate and may flake unless write HTTP methods also trigger a sync (or the test calls `syncReplica()` explicitly).
+- **Intentional cross-request eventual-consistency tests**: tests specifically asserting stale-replica behavior across two HTTP requests should disable or skip the barrier rather than running `syncReplica()` between them.
+- Once `replica_checkpoint_period = 1` is set, each `syncReplica()` call drops from ~300 ms to ~1 ms, so keeping the barrier is cheap while avoiding cross-request test flakes.
 
 ### Batch DB fixture inserts and table truncations
 Replace loops of single-row `insertSafe(...)` and sequential `truncateTable(...)` calls with the batch facade methods:
@@ -200,8 +213,8 @@ api-test-orchestrator \
   - `-XX:TieredStopAtLevel=1` when effective cgroup CPUs `<= 2` (detected from cgroup v2 `cpu.max` / cgroup v1 quota / `nproc`)
 - Every default is skipped automatically if you pass an overriding flag in `JAVA_OPTS` (for example `-XX:+UseG1GC`, `-Xmx1g`, `-XX:+TieredCompilation`, or `-Xss512k`).
 - Keep these defaults on 2-vCPU CI runners; they typically cut Peak RSS by 40–50% while lowering startup and JIT contention. If a single worker runs very high `--threads` on a large-RAM runner (8+ vCPU), override with `JAVA_OPTS="-XX:+UseG1GC -Xmx2g"`.
-- Speed up MySQL service cold boot in CI:
-  - Mount MySQL datadir on `tmpfs` with `--innodb-flush-log-at-trx-commit=0 --skip-log-bin` (except when replication is required, where `--sync-binlog=0 --innodb-flush-log-at-trx-commit=0` still keeps binlogs fast).
+- Speed up MySQL service cold boot and replication in CI:
+  - Mount MySQL datadir on `tmpfs` with `--innodb-flush-log-at-trx-commit=0 --skip-log-bin` (except when replication is required, where `--sync-binlog=0 --innodb-flush-log-at-trx-commit=0` keeps binlogs fast, and `--replica-checkpoint-period=1` on the replica eliminates the default 300 ms `MASTER_POS_WAIT` / `SOURCE_POS_WAIT` checkpoint stall).
   - Use `1s–2s` healthcheck intervals instead of `5s` during container boot.
   - Avoid importing the same large seed SQL twice into separate containers when a pre-initialized image or single dump restore can replace multi-file `initdb` replay.
   - Mount a persistent/cached mock TLS cert if `ATO_MOCK_SSL_GENERATE=true` runs on every shard; `ato`'s entrypoint skips `update-ca-trust extract` when the anchor cert hash is unchanged.
@@ -215,5 +228,5 @@ Execute in this order and verify green tests + measure wall-clock time after eac
 1. **Upgrade `ato` image/jar** to the latest Java 27 release.
 2. **Harden config**: add `karate.mockPorts`, disable unused reports (`outputHtml`, `outputJsonLines`, `outputCucumberJson`, `outputJunitXml`, `backupReportDir`), set `logging.level: WARN` (or `INFO`) + `failedOnly: true` + literal `excludePatterns`, and migrate `api:` wrapper scripts to `apps:`.
 3. **Clean up mock usage**: remove JS `startMockServer` retry/sleep loops; remove redundant `afterScenario` `stopMockServer` calls where the next scenario reuses the same fixed port; switch response variations to `setVariable` where practical.
-4. **Optimize DB & sync hot paths**: replace unconditional per-request `syncReplica()` with write-gated or explicit calls; convert multi-row fixture loops and multi-table cleanups to `insertRows` / `truncateTables`; replace fixed `Thread.sleep` calls with polling assertions.
+4. **Optimize DB & sync hot paths**: set `replica_checkpoint_period = 1` on test MySQL replicas to eliminate the 300 ms `MASTER_POS_WAIT` / `SOURCE_POS_WAIT` stall (keeping replica-lag semantics intact); convert multi-row fixture loops and multi-table cleanups to `insertRows` / `truncateTables`; replace fixed `Thread.sleep` calls with polling assertions.
 5. **Optimize CI sharding & concurrency**: switch to built-in `--shard` / `--timings` / `--write-timings`; tune shard count (or `--worker` / `--threads` with `@lock=` and dynamic ports); benchmark `JAVA_OPTS` and MySQL `tmpfs`/boot settings on the target CI runner.

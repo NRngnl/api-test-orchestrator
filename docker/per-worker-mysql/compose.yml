@@ -22,7 +22,7 @@ services:
 
   mysql-replica:
     <<: *mysql
-    command: ["--server-id=2", "--relay-log=relay-bin"]
+    command: ["--server-id=2", "--relay-log=relay-bin", "--replica-checkpoint-period=1"]
 
   replica-setup:
     image: ${ATO_MYSQL_IMAGE:-mysql:8.0}
